@@ -63,6 +63,13 @@ ISSUE_MOVED = "pc_moved"
 # Device registry identifier of the "all PCs" roll-up device.
 ROLLUP_DEVICE_ID = "all_pcs"
 
+# The config entry of the "all PCs" roll-up: one per Home Assistant, made by the integration
+# itself when a second PC is configured and removed when fewer than two are left.  It holds the
+# roll-up device and its entities, so that every PC's entry holds that PC's device only.
+CONF_ROLLUP = "rollup"
+ROLLUP_ENTRY_UNIQUE_ID = "pclink_all_pcs"
+ROLLUP_TITLE = "PC Link (all PCs)"
+
 # Unique ids of the "all PCs" roll-up entities (rollup.py).  A PC's own entities are
 # ``pclink_<device id>_...`` with ids made of letters, digits and underscores, so this
 # prefix can never be one of them.
@@ -82,6 +89,11 @@ PC_TRIGGERS = [
     "pin_locked_out", "reboot_pending", "updates_available", "usb_changed", "printer_error", "degraded",
     "config_invalid",
 ]
+
+
+def is_rollup_entry(entry) -> bool:
+    """Is this the config entry of the "all PCs" roll-up (not a PC)?"""
+    return bool((getattr(entry, "data", None) or {}).get(CONF_ROLLUP))
 
 
 def issue_id(kind: str, entry_id: str) -> str:

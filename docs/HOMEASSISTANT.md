@@ -598,9 +598,13 @@ remaining time and more as attributes), *status (all PCs)*, *active on* and
 
 It appears as soon as two PCs are set up and is worked out in Home Assistant
 from the state of each PC; nothing has to be configured. A PC that is
-switched off still counts with the minutes it reported today. The entities
-belong to one of the PC entries and move to another one when that PC is
-removed.
+switched off still counts with the minutes it reported today. It has an
+entry of its own on the integration's page, **PC Link (all PCs)**, made by
+the integration and removed again when fewer than two PCs are left; every
+PC's entry holds that PC's device only. To do without the all-PCs entities,
+disable that entry (a deleted one comes back with the next PC that is set
+up). Actions sent to this device go to every PC, for the actions where that
+makes sense.
 
 ## Shared budgets across PCs
 

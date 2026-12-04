@@ -228,7 +228,10 @@ loads with unavailable entities while the PC is off and can wake it
 PCs do not talk to each other. The Home Assistant integration holds every
 PC's state, and `custom_components/pclink/rollup.py` combines them into the
 "all PCs" device (a pure function plus a small hub that listens to each PC's
-coordinator). The same hub gives shared budgets (`time_limits.shared_budget`)
+coordinator). The device and its entities belong to a config entry of their
+own, which the integration makes (`SOURCE_SYSTEM`) when a second PC is set up
+and removes when fewer than two are left, so that every PC's entry holds that
+PC's device only. The same hub gives shared budgets (`time_limits.shared_budget`)
 their figures: it sends every PC that reports `shared_budget` the usage of the
 other PCs (the `peer_usage` command), which the PC keeps in its
 `FleetTracker` (`fleet.py`).

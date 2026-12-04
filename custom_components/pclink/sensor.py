@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .entity import PclinkEntity, async_setup_platform_entities
+from .const import is_rollup_entry
 from .rollup import async_setup_rollup_entities
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,5 +76,7 @@ class PclinkSensor(PclinkEntity, SensorEntity):
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
+    if is_rollup_entry(entry):   # the "all PCs" entry: the roll-up's entities, nothing of a PC
+        async_setup_rollup_entities(hass, entry, async_add_entities, "sensor")
+        return
     async_setup_platform_entities(hass, entry, async_add_entities, "sensor", PclinkSensor)
-    async_setup_rollup_entities(hass, entry, async_add_entities, "sensor")

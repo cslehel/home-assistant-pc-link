@@ -4,9 +4,11 @@ With two or more PCs configured, Home Assistant already holds each PC's state,
 so the roll-up is worked out here: per user the time used today across all
 PCs, the PCs they are on, and how many PCs are online and in use.
 
-The entities belong to one of the PC entries - the first one set up while at
-least two PCs are configured.  When that entry goes away, another one takes
-over (see ``__init__.py``).
+The device and its entities belong to a config entry of their own, "PC Link (all
+PCs)", which the integration makes when a second PC is set up and removes when
+fewer than two are left (see ``__init__.py``); every PC's entry holds that PC's
+device only.  Up to 0.6.3 they belonged to the entry of one of the PCs, and
+``adopt_rollup_registrations`` moves them over.
 """
 from __future__ import annotations
 
@@ -32,7 +34,8 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 
 from .api import PclinkApiError, PclinkAuthError
-from .const import CATALOG_REMOVE_GRACE_SECONDS, DOMAIN, MANUFACTURER, ROLLUP_DEVICE_ID, ROLLUP_UNIQUE_PREFIX
+from .const import (CATALOG_REMOVE_GRACE_SECONDS, DOMAIN, MANUFACTURER, ROLLUP_DEVICE_ID, ROLLUP_UNIQUE_PREFIX,
+                    is_rollup_entry)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -359,9 +362,42 @@ def get_hub(hass: HomeAssistant) -> RollupHub:
 
 def configured_pcs(hass: HomeAssistant, leaving: Optional[str] = None) -> int:
     """PCs set up, not counting ``leaving`` - an entry being removed, which older Home
-    Assistant (2024.3) still lists while ``async_remove_entry`` runs."""
+    Assistant (2024.3) still lists while ``async_remove_entry`` runs - nor the roll-up's entry."""
     return sum(1 for entry in hass.config_entries.async_entries(DOMAIN)
-               if entry.source != "ignore" and not entry.disabled_by and entry.entry_id != leaving)
+               if entry.source != "ignore" and not entry.disabled_by and entry.entry_id != leaving
+               and not is_rollup_entry(entry))
+
+
+def rollup_entry(hass: HomeAssistant) -> Optional[ConfigEntry]:
+    """The roll-up's config entry, enabled or not; None while there is none."""
+    return next((entry for entry in hass.config_entries.async_entries(DOMAIN) if is_rollup_entry(entry)), None)
+
+
+@callback
+def adopt_rollup_registrations(hass: HomeAssistant, entry: ConfigEntry) -> int:
+    """Move the roll-up's entities and device to its own entry.
+
+    Before 0.6.4 they belonged to the entry of one of the PCs - whichever was set up first,
+    so after a few restarts the device was listed under several PCs.  Returns how many
+    entities were moved; their entity ids and history stay."""
+    registry = er.async_get(hass)
+    moved = 0
+    for reg_entry in list(registry.entities.values()):
+        if reg_entry.platform == DOMAIN and reg_entry.unique_id.startswith(ROLLUP_UNIQUE_PREFIX)                 and reg_entry.config_entry_id != entry.entry_id:
+            registry.async_update_entity(reg_entry.entity_id, config_entry_id=entry.entry_id)
+            moved += 1
+    devices = dr.async_get(hass)
+    for other in hass.config_entries.async_entries(DOMAIN):
+        if other.entry_id == entry.entry_id:
+            continue
+        for device in dr.async_entries_for_config_entry(devices, other.entry_id):
+            if (DOMAIN, ROLLUP_DEVICE_ID) in device.identifiers:
+                # the new entry first: a device whose last entry is taken away is deleted
+                devices.async_update_device(device.id, add_config_entry_id=entry.entry_id)
+                devices.async_update_device(device.id, remove_config_entry_id=other.entry_id)
+    if moved:
+        _LOGGER.info("Moved %d entities of the roll-up of all PCs to its own entry", moved)
+    return moved
 
 
 @callback
@@ -504,7 +540,7 @@ def _entities(hub: RollupHub, platform: str, user: Optional[str]) -> list[Entity
 @callback
 def async_setup_rollup_entities(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback,
                                 platform: str) -> None:
-    """Called by the sensor and binary_sensor platforms of every entry; only the owner's adds anything."""
+    """Called by the sensor and binary_sensor platforms of the roll-up's own entry."""
     hub = get_hub(hass)
     if hub.owner_entry_id != entry.entry_id:
         return

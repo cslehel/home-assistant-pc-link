@@ -9,7 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_FINGERPRINT, CONF_TOKEN, DOMAIN
+from .const import CONF_FINGERPRINT, CONF_TOKEN, DOMAIN, is_rollup_entry
 from .coordinator import PclinkCoordinator
 
 TO_REDACT = {CONF_TOKEN, CONF_HOST, CONF_FINGERPRINT}
@@ -88,6 +88,12 @@ def _catalog_summary(catalog: dict[str, Any]) -> dict[str, Any]:
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
+    if is_rollup_entry(entry):   # the "all PCs" roll-up: no PC of its own; how many it adds up
+        from .rollup import get_hub
+
+        hub = get_hub(hass)
+        return {"rollup": True, "entry_state": str(entry.state), "pcs": len(hub.data.get("pcs", {})),
+                "pcs_online": hub.data.get("pcs_online"), "users": len(hub.data.get("users", {}))}
     data: dict[str, Any] = {
         "entry": async_redact_data(dict(entry.data), TO_REDACT),
         "entry_state": str(entry.state),

@@ -24,7 +24,8 @@ from .api import (
     normalize_fingerprint,
     split_address,
 )
-from .const import CONF_FINGERPRINT, CONF_TLS, CONF_TOKEN, DEFAULT_PORT, DOMAIN, ISSUE_MOVED, issue_id
+from .const import (CONF_FINGERPRINT, CONF_ROLLUP, CONF_TLS, CONF_TOKEN, DEFAULT_PORT, DOMAIN, ISSUE_MOVED,
+                    ROLLUP_ENTRY_UNIQUE_ID, ROLLUP_TITLE, is_rollup_entry, issue_id)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -253,6 +254,16 @@ class PclinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                                         "name": name, "host": f"{host}:{port}",
                                         "security": describe_security(address.get(CONF_TLS), address.get(CONF_FINGERPRINT))})
 
+    # -- the "all PCs" roll-up ---------------------------------------------------------------
+    async def async_step_system(self, data: Optional[dict[str, Any]] = None):
+        """The roll-up's entry, made by the integration itself when a second PC is configured
+        (``_sync_rollup_entry`` in __init__.py); nothing to ask."""
+        if not (data or {}).get(CONF_ROLLUP):
+            return self.async_abort(reason="unknown")
+        await self.async_set_unique_id(ROLLUP_ENTRY_UNIQUE_ID)
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(title=ROLLUP_TITLE, data={CONF_ROLLUP: True})
+
     # -- token changed --------------------------------------------------------------------
     async def async_step_reauth(self, entry_data: dict[str, Any]):
         return await self.async_step_reauth_confirm()
@@ -261,6 +272,8 @@ class PclinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._current_entry()
         if entry is None:
             return self.async_abort(reason="unknown")
+        if is_rollup_entry(entry):
+            return self.async_abort(reason="rollup")
         errors: dict[str, str] = {}
         if user_input is not None:
             token = user_input[CONF_TOKEN]
@@ -283,6 +296,8 @@ class PclinkConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._current_entry()
         if entry is None:
             return self.async_abort(reason="unknown")
+        if is_rollup_entry(entry):
+            return self.async_abort(reason="rollup")
         errors: dict[str, str] = {}
         if user_input is not None:
             data, error = await async_validate_new_address(self.hass, entry, user_input)

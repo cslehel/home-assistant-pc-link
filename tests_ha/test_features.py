@@ -16,7 +16,7 @@ from custom_components.pclink.diagnostics import async_get_config_entry_diagnost
 from custom_components.pclink.rollup import peer_usage
 
 from conftest import make_catalog
-from test_rollup import add_pc, settle, several_pcs
+from test_rollup import add_pc, rollup_device, settle, several_pcs
 
 TAMPER_REASONS = ["agent_silent", "agent_killed", "report_rejected", "clock_changed", "time_zone_changed"]
 
@@ -56,9 +56,8 @@ async def test_set_profile_action(hass: HomeAssistant, fake_client, entry_data) 
 async def test_set_profile_goes_to_every_pc_through_the_all_pcs_device(hass: HomeAssistant, fake_client, entry_data) -> None:
     with several_pcs(fake_client):
         await add_pc(hass, "192.168.1.50")
-        second = await add_pc(hass, "192.168.1.51")
-        rollup = next(d for d in dr.async_entries_for_config_entry(dr.async_get(hass), second.entry_id)
-                      if (DOMAIN, "all_pcs") in d.identifiers)
+        await add_pc(hass, "192.168.1.51")
+        rollup = rollup_device(hass)
         await hass.services.async_call(DOMAIN, "set_profile", {"device_id": rollup.id, "profile": "holiday"}, blocking=True)
         assert [c.commands[-1] for c in fake_client.instances] == [{"action": "set_profile", "profile": "holiday"}] * 2
         # an answer to a time request belongs to the PC it was made on

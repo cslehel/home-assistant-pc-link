@@ -20,7 +20,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import async_register_admin_service
 
 from .api import PclinkApiError, PclinkAuthError, PclinkCommandError, PclinkThrottledError, PclinkWrongDeviceError
-from .const import DOMAIN, ROLLUP_DEVICE_ID, device_entry_ids
+from .const import DOMAIN, ROLLUP_DEVICE_ID, device_entry_ids, is_rollup_entry
 from .coordinator import PclinkCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -294,7 +294,7 @@ def resolve_targets(hass: HomeAssistant, device_ids: Optional[list[str]], action
     for the actions that can be sent to all of them (``ALL_PCS_ACTIONS``)."""
     coordinators = _coordinators(hass)
     entries = {entry.entry_id: entry for entry in hass.config_entries.async_entries(DOMAIN)
-               if entry.source != "ignore" and not entry.disabled_by}
+               if entry.source != "ignore" and not entry.disabled_by and not is_rollup_entry(entry)}
     device_ids = _target_devices(hass, device_ids, entity_ids, area_ids, floor_ids, label_ids)
     if not device_ids:
         # "the only PC" is decided on what is configured, not on what happens to be
@@ -313,7 +313,7 @@ def resolve_targets(hass: HomeAssistant, device_ids: Optional[list[str]], action
         match = None
         not_loaded = None
         if device is not None and (DOMAIN, ROLLUP_DEVICE_ID) in device.identifiers:
-            # The roll-up device belongs to one PC's entry, but it is not that PC.
+            # The roll-up device stands for the PCs, not for an entry of its own.
             if action not in ALL_PCS_ACTIONS:
                 raise ServiceValidationError(
                     f"pclink.{action} does one thing on one PC and cannot be sent to all PCs at once: choose the PC")

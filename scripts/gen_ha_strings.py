@@ -202,6 +202,7 @@ strings = {
             "no_id": "The discovered service did not identify itself.",
             "wrong_device": "The PC at that address is not the one that was discovered.",
             "unknown": "Unexpected error.",
+            "rollup": "This entry adds up all PCs; it has nothing to set up. It goes by itself when fewer than two PCs are left; disable it to do without the all-PCs entities.",
         },
     },
     "device_automation": {"trigger_type": {**user_triggers, **pc_triggers}},

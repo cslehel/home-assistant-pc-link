@@ -32,7 +32,7 @@ from custom_components.pclink.diagnostics import async_get_config_entry_diagnost
 from custom_components.pclink.rollup import build_rollup, get_hub
 
 from conftest import make_catalog, make_state
-from test_rollup import add_pc, rollup_entities, several_pcs
+from test_rollup import add_pc, rollup_device, rollup_entities, several_pcs, the_rollup_entry
 from test_update_wake import UPDATE
 
 try:
@@ -297,11 +297,10 @@ async def test_missed_events_are_replayed_once(hass: HomeAssistant, fake_client,
 async def test_all_pcs_device_fans_out_or_is_refused(hass: HomeAssistant, fake_client, entry_data) -> None:
     with several_pcs(fake_client):
         first = await add_pc(hass, "192.168.1.50")
-        second = await add_pc(hass, "192.168.1.51")
+        await add_pc(hass, "192.168.1.51")
         testpc = next(c for c in fake_client.instances if c.host == "192.168.1.50")
         den = next(c for c in fake_client.instances if c.host == "192.168.1.51")
-        rollup = next(d for d in dr.async_entries_for_config_entry(dr.async_get(hass), second.entry_id)
-                      if (DOMAIN, "all_pcs") in d.identifiers)
+        rollup = rollup_device(hass)
         await hass.services.async_call(DOMAIN, "lock", {"device_id": rollup.id, "user": "kevin"}, blocking=True)
         assert testpc.commands[-1] == {"action": "lock", "user": "kevin"} == den.commands[-1]
         # the same through target: (an entity of the roll-up) and with an ordinary PC next to it
@@ -458,15 +457,14 @@ async def test_rollup_total_keeps_the_minutes_of_a_pc_that_is_off_at_start(hass:
 async def test_rollup_is_removed_when_one_pc_is_left(hass: HomeAssistant, fake_client, entry_data) -> None:
     with several_pcs(fake_client):
         first = await add_pc(hass, "192.168.1.50")
-        second = await add_pc(hass, "192.168.1.51")
-        assert set(rollup_entities(hass).values()) == {second.entry_id}
-        # the PC that does NOT hold the roll-up is deleted: the holder alone needs none either
+        await add_pc(hass, "192.168.1.51")
+        assert set(rollup_entities(hass).values()) == {the_rollup_entry(hass).entry_id}
+        # a PC is deleted: the other alone needs no roll-up
         assert await hass.config_entries.async_remove(first.entry_id)
         await hass.async_block_till_done()
         assert rollup_entities(hass) == {} and get_hub(hass).owner_entry_id is None
         assert hass.states.get("sensor.pc_link_all_pcs_pcs_online") is None
-        assert not [d for d in dr.async_entries_for_config_entry(dr.async_get(hass), second.entry_id)
-                    if (DOMAIN, "all_pcs") in d.identifiers]
+        assert the_rollup_entry(hass) is None and rollup_device(hass) is None
         assert hass.states.get("sensor.den_cpu_usage").state == "12.5"
 
 

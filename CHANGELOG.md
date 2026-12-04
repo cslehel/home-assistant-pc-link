@@ -4,6 +4,30 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [0.6.4] - 2026-12-04
+
+### Install
+
+- **Home Assistant:** update PC Link in HACS (or the Marketplace), then
+  restart Home Assistant. The *PC Link (all PCs)* entry appears by itself and
+  takes over the all-PCs device and its entities.
+- **Standalone Windows version:** nothing changed on the PC; updating it (the
+  *PC Link update* entity, or `PCLink-0.6.4-windows-x64.zip` below with
+  **install.cmd**) is optional. Details:
+  [installation guide](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/INSTALL.md).
+
+### Changed
+
+- **The "PC Link (all PCs)" device has an entry of its own** on the
+  integration's page, listed once (Home Assistant sorts the entries by title),
+  and every PC's entry holds that PC's device only. Until now it belonged to the
+  entry of one of the PCs - whichever was set up first, so after a few
+  restarts it was listed under every PC, and each PC had two devices to
+  expand. Its entities move to the new entry by themselves and keep their
+  entity ids and history. The entry is made when a second PC is set up and
+  goes when fewer than two are left; disable it to do without the all-PCs
+  entities.
+
 ## [0.6.3] - 2026-12-04
 
 ### Install
