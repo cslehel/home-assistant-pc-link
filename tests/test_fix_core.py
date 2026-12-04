@@ -549,6 +549,52 @@ def test_a_closed_tab_is_not_escalated_by_answers_about_a_window_already_gone():
     assert orch._users["kevin"].closing is None and len(agents.of("close")) == 1
 
 
+def test_a_child_who_is_an_administrator_is_shown_in_home_assistant():
+    """ALIEN-17-R4: luca's account was in the Administrators group - one UAC "Yes" stops PC Link -
+    and nothing said so."""
+    orch, sessions, api, _agents = close_setup()
+    asked = []
+
+    def probe(names):
+        asked.append(list(names))
+        return ["Kevin"]
+
+    orch.admin_probe = probe
+    orch._admin_check_due = core_module.NEVER
+    tick(orch)
+    assert asked == [["kevin"]]   # the managed accounts only, not the parent ("dad", unlimited)
+    assert api.pc["admin_account"] is True and api.pc["admin_account_details"]["accounts"] == ["kevin"]
+    assert api.pc["admin_account_details"]["checked"]
+    assert user_state(api)["administrator"] is True and user_state(api, "dad")["administrator"] is False
+    assert [e["kind"] for e in orch.store.recent_events(10, kind="admin_account")] == ["admin_account"]
+    sensor = next(e for e in orch.api_entities()["entities"] if e["key"] == "admin_account")
+    assert (sensor["platform"], sensor["device_class"], sensor["attributes"]) == (
+        "binary_sensor", "problem", "admin_account_details")
+    tick(orch)
+    assert len(asked) == 1   # not every tick: every ADMIN_CHECK_SECONDS
+    orch.admin_probe = lambda names: []   # made a standard account
+    tick(orch, core_module.ADMIN_CHECK_SECONDS)
+    assert api.pc["admin_account"] is False and user_state(api)["administrator"] is False
+    assert len(orch.store.recent_events(10, kind="admin_account")) == 1
+
+
+def test_another_program_or_site_in_front_wakes_the_loop_a_new_title_does_not():
+    """ALIEN-17-R4: a blocked site was closed 5-10 s after it opened - the agent's report waited for
+    the next tick.  A report with another program or website in front wakes the loop at once."""
+    orch, _sessions, _api, _agents = close_setup()
+    orch._wake.clear()
+    report(orch, name="chrome.exe", domain="google.com", pid=77, title="Google")
+    assert orch._wake.is_set()
+    orch._wake.clear()
+    report(orch, name="chrome.exe", domain="google.com", pid=77, title="Google - a search")   # only the title
+    assert not orch._wake.is_set()
+    report(orch, name="chrome.exe", domain="tiktok.com", pid=77, title="TikTok")
+    assert orch._wake.is_set()
+    orch._wake.clear()
+    report(orch, name="roblox.exe", pid=9)
+    assert orch._wake.is_set()
+
+
 def test_a_window_still_there_is_asked_again_on_the_next_tick():
     orch, _sessions, _api, agents = close_setup()
     for _ in range(3):

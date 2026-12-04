@@ -10,7 +10,13 @@ The thing that matters for screen-time limits is: **a monitored user must not
 be able to stop the enforcement to give themselves more time.** A monitored
 user, in Windows terms, should be a **standard (non-administrator) account** —
 that is the correct configuration for any parental-control setup, and it is the
-real security boundary the operating system gives you.
+real security boundary the operating system gives you. PC Link checks this:
+the PC's **Monitored account is an administrator** problem sensor in Home
+Assistant turns on, with the accounts in its `accounts` attribute, when an
+account it manages (in workplace mode: records) is in the local Administrators
+group. Such an account can stop PC Link with one "Yes" in a UAC prompt. The
+check runs every 10 minutes and after a configuration reload, and the event log
+records `admin_account`.
 
 The service is designed so that a standard user cannot:
 

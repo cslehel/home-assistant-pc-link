@@ -159,7 +159,9 @@ The monitored (standard) user cannot stop, pause, disable or delete the service
 to escape their limit; administrators keep full control. A **tamper warning**
 per child tells Home Assistant when the agent was killed or went silent, sent
 forged reports, or the PC's clock or time zone was changed, and a **service
-problem** sensor reports when the service itself is not working properly. The
+problem** sensor reports when the service itself is not working properly. A
+**Monitored account is an administrator** sensor says when a child's account
+is in the Administrators group, which would let it stop PC Link. The
 local API can be closed to the other users of the PC with a read-only token,
 kept apart from configuration changes with an admin token and served over
 HTTPS, and a code-signed copy only updates itself to a newer release signed by

@@ -95,6 +95,8 @@ def test_blocked_rule_and_outside_hours():
     now = datetime(2026, 9, 28, 15, 0, 0)
     d = eng.tick("kevin", policy, now, browsing("tiktok.com", category="social"))
     assert d and d[0].kind == "close" and "No TikTok" in d[0].message
+    # the message and the close reach the agent together: it is being closed, not later
+    assert d[0].message.endswith("It is being closed.")
     late = datetime(2026, 9, 28, 21, 0, 0)
     d = eng.tick("kevin", policy, late, browsing("youtube.com", category="video"))
     assert d and d[0].kind == "close" and "time of day" in d[0].message

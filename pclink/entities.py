@@ -238,9 +238,11 @@ class EntityFactory:
 
     def binary_sensor(self, object_id: str, name: str, key: str, *,
                       device_class: Optional[str] = None, icon: Optional[str] = None,
-                      diagnostic: bool = False) -> Entity:
+                      diagnostic: bool = False, attributes_key: Optional[str] = None) -> Entity:
         spec = {"platform": "binary_sensor", "name": name, "value": key, "device_class": device_class, "icon": icon,
                 "category": "diagnostic" if diagnostic else None}
+        if attributes_key:
+            spec["attributes"] = attributes_key
         return self._entity("binary_sensor", object_id, spec)
 
     def switch(self, object_id: str, name: str, key: str, *, icon: Optional[str] = None, config: bool = True,
@@ -374,6 +376,10 @@ class EntityFactory:
                    icon="mdi:briefcase-account" if workplace else "mdi:human-male-child", diagnostic=True))
         # switching it changes mode: in config.yaml (admin token); disabled in Home Assistant until enabled,
         # since workplace mode switches all parental control off
+        # a child (or an employee) who is an administrator can stop PC Link: the accounts in attributes
+        e.append(self.binary_sensor("admin_account", "Monitored account is an administrator", "admin_account",
+                                    device_class="problem", icon="mdi:shield-alert",
+                                    attributes_key="admin_account_details"))
         e.append(self.select("pclink_mode", "PC Link mode", "mode", list(MODE_OPTIONS),
                              icon="mdi:briefcase-account" if workplace else "mdi:human-male-child", enabled=False))
         if workplace:

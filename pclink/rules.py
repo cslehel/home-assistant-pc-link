@@ -428,7 +428,7 @@ class RuleEngine:
                     msg = rule.message or f"Your daily time for {rule.name} ({st.limit_minutes} min) is used up."
                 decisions.append(RuleDecision(
                     kind=rule.action, source="rule", slug=rule.slug, title=f"{rule.name}: not allowed now",
-                    message=msg + (" It will be closed." if rule.action == "close" else ""),
+                    message=msg + (" It is being closed." if rule.action == "close" else ""),
                     level="critical" if rule.action == "close" else "warning", notify=notify,
                     close_tab=is_browser_site and bool(rule.sites or rule.categories) and _norm_exe(activity.app or "") not in {_norm_exe(a) for a in rule.apps},
                     app=activity.app, minutes_left=0,
@@ -471,7 +471,7 @@ class RuleEngine:
                 rt.last_notify["focus"] = now_ts
             decisions.append(RuleDecision(
                 kind=policy.focus.action, source="focus", slug="focus", title="Focus mode",
-                message=policy.focus.message + (" It will be closed." if policy.focus.action == "close" else ""),
+                message=policy.focus.message + (" It is being closed." if policy.focus.action == "close" else ""),
                 level="warning", notify=notify, close_tab=is_browser_site, app=activity.app,
             ))
         return decisions

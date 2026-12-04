@@ -480,6 +480,16 @@ def test_the_mode_cannot_be_switched_without_a_file_or_with_a_broken_one(tmp_pat
     assert path.read_text(encoding="utf-8") == "mode: workplace\nmode: workplace\n"
 
 
+def test_the_recorded_employees_are_checked_for_being_administrators():
+    orch, sessions, api, agents = build(MONDAY)
+    asked = []
+    orch.admin_probe = lambda names: asked.append(list(names)) or ["Anna"]
+    sessions.sessions = [session("anna", 2), session("admin", 3)]
+    step(orch, sessions)
+    assert asked and "anna" in asked[0] and "admin" not in asked[0]   # exclude_users are not monitored
+    assert api.pc["admin_account_details"]["accounts"] == ["anna"]
+
+
 def test_switching_the_mode_needs_the_admin_token():
     assert is_admin_command({"action": "set_mode", "mode": "workplace"})
     assert is_admin_command({"action": "set", "entity": "pclink_mode", "value": "parental"})

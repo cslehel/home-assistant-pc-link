@@ -65,6 +65,7 @@ LOCK_CONFIRM_SECONDS = 10.0          # the agent gets this long to lock before a
 LOCK_RETRY_SECONDS = 30.0            # a seat that could not be locked is not tried again sooner
 UNKNOWN_SITE_CONFIRM_SECONDS = 5.0    # a web app's site unknown this long (same window) before focus mode acts on it
 CLOSE_ESCALATE_SECONDS = 30.0        # a window that is still there this long after being closed gets the next, harder step
+ADMIN_CHECK_SECONDS = 600.0          # how often the monitored accounts are checked for being administrators
 CLOSE_REPEAT_SECONDS = 2.5           # a close is not asked again sooner (at least one agent poll more): the agent's
                                      # answer wakes the loop at once, before its next report can say the window went
 AGENT_EXIT_WINDOW = 600.0             # an agent that exits more than AGENT_EXIT_LIMIT times within this is being killed
@@ -335,6 +336,11 @@ class Orchestrator:
         self.my_data_factory: Optional[Callable[[Config], Any]] = None
         self.my_data_links = MyDataLinks(clock=lambda: self._mono())
         self._mode_checked = False   # the first tick looks at a switch of mode (see _check_mode)
+        # monitored accounts in the Administrators group: they can stop PC Link (see _check_admins)
+        self.admin_probe: Callable[[list[str]], list[str]] = lambda names: []   # build_orchestrator: Windows' group
+        self._admin_accounts: list[str] = []
+        self._admin_checked: Optional[float] = None   # wall time of the last check
+        self._admin_check_due = NEVER                 # monotonic time of the last check
         self._wp_cache: Optional[tuple[Any, Any, WorkplaceConfig]] = None   # (config's section, stored, merged)
         for policy in cfg.time_limits.users:
             self._ensure_user(policy.key)
@@ -570,10 +576,16 @@ class Orchestrator:
             # no window title, page address or media title is kept, whatever an agent sends
             report = redact_report(report)
         report.received = self._mono()
+        previous = self._reports.get(session_id)
         self._reports[session_id] = report
         slot = self._agents.get(session_id)
         if slot:
             slot.last_report = report.received
+        if previous is None or _front(previous) != _front(report):
+            # another program or website in front: the rules look at it now, not on the next
+            # tick (a blocked site stayed up to a whole tick longer).  The agent reports a change
+            # at most once per poll, so this cannot make the loop spin.
+            self._wake.set()
 
     def on_agent_message(self, session_id: int, message: dict[str, Any]) -> None:
         """Non-report messages from an agent (screenshot results, close results); handled on
@@ -714,6 +726,7 @@ class Orchestrator:
         if not self._mode_checked:
             step("mode", self._check_mode)
         step("tamper", self._apply_pc_tamper, by_user)
+        step("administrators", self._check_admins, mono)
         counted = by_user
         if self.cfg.workplace_mode:
             # nobody is limited; the time used is only counted for whom - and when - activity is recorded
@@ -871,6 +884,33 @@ class Orchestrator:
         if key in wp.exclude_users or (wp.users and key not in wp.users):
             return False
         return now is None or in_work_hours(wp, now)
+
+    def _monitored_accounts(self) -> list[str]:
+        """The accounts PC Link is there for: the limited ones (parental mode), the recorded ones
+        (workplace mode).  Parents and excluded accounts are administrators by right."""
+        if self.cfg.workplace_mode:
+            return sorted(u for u in self._users if self.records(u))
+        return sorted(self.timekeeper.managed_users())
+
+    def _check_admins(self, mono: float) -> None:
+        """Every ADMIN_CHECK_SECONDS: which monitored accounts are administrators of this PC.  One
+        "Yes" in a UAC prompt lets such an account stop the service or change its configuration,
+        whatever PC Link does - Home Assistant shows it (``admin_account``), the log says it."""
+        if mono - self._admin_check_due < ADMIN_CHECK_SECONDS:
+            return
+        self._admin_check_due = mono
+        names = self._monitored_accounts()
+        found = sorted({str(n).lower() for n in self.admin_probe(names)}) if names else []
+        self._admin_checked = self.clock().timestamp()
+        if found == self._admin_accounts:
+            return
+        for user in found:
+            if user not in self._admin_accounts:
+                log.warning("%s is an administrator of this PC: one \"Yes\" in a UAC prompt lets it stop PC Link - "
+                            "make it a standard account", user)
+                self.store.log_event(user, "admin_account", "an administrator of this PC: it can stop PC Link")
+        self._admin_accounts = found
+        self._last_api_push = NEVER   # Home Assistant gets it now
 
     def _check_mode(self) -> None:
         """Note the mode in force.  On the switch to workplace mode nothing limits anybody any
@@ -2149,6 +2189,7 @@ class Orchestrator:
             "screenshot": view.screenshot,
             # a sign that the user worked around PC Link (see _flag_tamper); stays until a parent clears it
             "tamper": view.tamper is not None,
+            "administrator": user in self._admin_accounts,
             "tamper_reason": view.tamper["reason"] if view.tamper else None,
             "tamper_at": _iso(view.tamper.get("ts"), now.tzinfo) if view.tamper else None,
             "tamper_details": {"reason": view.tamper["reason"], "at": _iso(view.tamper.get("ts"), now.tzinfo),
@@ -2574,6 +2615,10 @@ class Orchestrator:
         snap["service_status"] = "running"
         until = self.usersim_relay_until()
         snap["usersim_relay"] = until is not None
+        snap["admin_account"] = bool(self._admin_accounts)
+        snap["admin_account_details"] = {"accounts": list(self._admin_accounts),
+                                         "checked": _iso(self._admin_checked, self.clock().tzinfo)
+                                         if self._admin_checked else None}
         snap["usersim_relay_details"] = {"until": _iso(until, self.clock().tzinfo) if until else None,
                                          "hours": usersim_relay.DEFAULT_HOURS}
         snap["mode"] = self.cfg.mode
@@ -3609,6 +3654,7 @@ class Orchestrator:
             self._apply_api_config(new_cfg)
             self._wire_my_data(new_cfg)
             self._mode_checked = False   # the next tick looks at a switch of mode
+            self._admin_check_due = NEVER   # other accounts may be monitored now
             self._attach_blocker_memory()
             if self.launcher is not None and agent_settings(old) != new_agent_settings:
                 self.launcher.agent_settings = new_agent_settings
@@ -3819,6 +3865,20 @@ def _int_or_none(value: Any) -> Optional[int]:
         return None
 
 
+def _administrators_among(names: list[str]) -> list[str]:
+    from .hardening import administrators_among
+
+    return administrators_among(names)
+
+
+def _front(report: AgentReport) -> tuple:
+    """What a report says is in front, as far as rules and focus mode care: the program and the
+    website - not the window title, which a page or a player keeps changing."""
+    fg = report.foreground
+    return ((fg.pid, (fg.name or "").lower()) if fg is not None else None, report.locked, report.domain,
+            report.site_unknown, report.app_id)
+
+
 def _redact(data: dict[str, Any]) -> dict[str, Any]:
     """A command as it may be written to the log: no token, no PIN."""
     out = {k: v for k, v in data.items() if k not in ("token", "pin")}
@@ -3950,6 +4010,7 @@ def build_orchestrator(cfg: Config) -> Orchestrator:
             on_disconnect=orch.on_agent_disconnected, on_message=orch.on_agent_message,
         )
     orch.my_data_factory = lambda c: my_data_server(c, orch)
+    orch.admin_probe = _administrators_among
     if cfg.api.enabled:
         from .api import ApiServer
         from .webui import SETUP_PAGE

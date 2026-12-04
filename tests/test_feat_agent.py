@@ -268,3 +268,14 @@ def test_service_settings_are_used(monkeypatch):
     limit = float(settings["poll_watchdog_seconds"])
     assert Watchdog(max(limit, settings["poll_seconds"] * 5)).limit == 45.0
     assert not Watchdog(0.0).expired(1e9)
+
+
+def test_a_hidden_window_in_front_is_not_taken_for_the_program_in_use():
+    """ALIEN-17-R4: the laptop's on-screen display kept the front with a window nobody sees, and
+    became the child's current app and top app of the day."""
+    assert w.shown_front(10, True, 5, True) == 10      # a visible window in front: that one
+    assert w.shown_front(10, False, 5, True) == 5      # hidden: the last one in front that is still shown
+    assert w.shown_front(10, False, 5, False) == 10    # that one is gone too: as before
+    assert w.shown_front(10, False, 0, False) == 10    # nothing seen yet
+    assert w.shown_front(10, False, 10, True) == 10
+    assert w.shown_front(0, False, 5, True) == 0       # nothing in front (a desktop switch)

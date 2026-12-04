@@ -177,6 +177,31 @@ def test_input_as_pclink_closes_a_window_is_not_taken_for_a_person(tmp_path):
     log.close()
 
 
+def test_no_new_message_within_pclinks_30_seconds_is_not_a_warning(tmp_path):
+    """PC Link shows the same rule's message at most every 30 s: a site opened again right after
+    gets closed without one (ALIEN-17-R4: 3 of 4 runs in a row warned)."""
+    log = usersim.EventLog(str(tmp_path / "events.jsonl"))
+    log.add("notification", title="TikTok: not allowed now", text="tiktok.com is not allowed.")
+    seq0, t0 = log.seq, time.time() + 1
+    checks = []
+
+    class Run:
+        data: dict = {}
+
+        def check(self, name, ok, detail="", severity="error"):
+            checks.append((name, ok, detail))
+
+        def sleep(self, seconds):
+            pass
+
+    sim = type("Sim", (), {"events": log})()
+    assert usersim._user_feedback(sim, Run(), seq0, True, wait=0, t0=t0) == []
+    assert checks[-1][1] is None and "every 30 s" in checks[-1][2]
+    assert usersim._user_feedback(sim, Run(), seq0, True, wait=0, t0=t0 + 60) == []   # long before: a warning
+    assert checks[-1][1] is False
+    log.close()
+
+
 def test_event_log_rotates(tmp_path):
     path = str(tmp_path / "events.jsonl")
     log = usersim.EventLog(path, max_bytes=2000)

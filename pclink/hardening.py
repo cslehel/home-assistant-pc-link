@@ -209,6 +209,30 @@ def _admin_sids() -> set[str]:
         return set()
 
 
+def administrators_among(names: list[str]) -> list[str]:
+    """Which of these local accounts are in the Administrators group.  Such an account can stop
+    PC Link with one "Yes" in a UAC prompt, whatever PC Link does: it should be a standard one.
+    Empty when it cannot be told (not Windows, pywin32 missing, the group unreadable)."""
+    if sys.platform != "win32" or not names:
+        return []
+    admins = _admin_sids()
+    if not admins:
+        return []
+    try:
+        import win32security  # type: ignore
+    except Exception:  # noqa: BLE001
+        return []
+    found: list[str] = []
+    for name in names:
+        try:
+            sid, _domain, _kind = win32security.LookupAccountName(None, name)
+            if win32security.ConvertSidToStringSid(sid) in admins:
+                found.append(name)
+        except Exception:  # noqa: BLE001 - no such account (any more): nothing to say about it
+            continue
+    return found
+
+
 def _trusted_owners() -> set[str]:
     """Who may have written what is in the data folder: LocalSystem, Administrators, the
     members of that group (an elevated editor may leave its user as the owner) and this process.

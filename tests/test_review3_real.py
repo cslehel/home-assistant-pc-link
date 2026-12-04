@@ -355,7 +355,10 @@ def test_real_signatures_and_their_issuing_ca(tmp_path):
         assert len(sig.thumbprint) == 40 and len(sig.root) == 40 and len(sig.ca) == 40
         assert sig.ca_subject.startswith("CN=") and sig.issuer == sig.ca_subject
         assert len(sig.ca_key) == 64 and int(sig.ca_key, 16) >= 0
-    assert bad.status == "invalid" and bad.thumbprint == emb.thumbprint   # the signer is still read, the hash is wrong
+    # the signer is still read, the hash is wrong.  Not necessarily emb's certificate: where Windows
+    # also lists the file in a catalog (explorer.exe on newer builds) it reports the intact copy by
+    # the catalog's signature and the broken one by the file's own (Get-AuthenticodeSignature).
+    assert bad.status == "invalid" and len(bad.thumbprint) == 40 and "Microsoft" in bad.subject
     assert plain.status == "unsigned" and not plain.thumbprint and not plain.ca
 
     # the same publisher: the same certificate; or a renewal from the same CA and root

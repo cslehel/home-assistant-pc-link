@@ -294,7 +294,10 @@ Everything is grouped under one HA **device** named after the PC. Its entities:
   **Reboot pending**, `sensor` last update check; `button` **Check for
   updates** and, with `allow_install`, **Install updates** (`windows_update:`).
 - `binary_sensor` someone using the PC,
-  **someone at the PC** (presence), battery charging, **Parent PIN unlocked**.
+  **someone at the PC** (presence), battery charging, **Parent PIN unlocked**,
+  **Monitored account is an administrator** (a problem sensor; the `accounts`
+  attribute names them: such an account can stop PC Link, make it a standard
+  one).
 - `text` **Parent PIN** (password field; see *Parent PIN* below), broadcast
   message to everyone.
 - `switch` time limits (global on/off), **Parent at home** (auto-extends

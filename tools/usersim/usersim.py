@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 APP_NAME = "pclink-usersim"
 DEFAULT_PORT = 47400
 PORT_TRIES = 10
@@ -3134,9 +3134,15 @@ def _check_close_logged(sim: Simulator, run: ScenarioRun, t0: float, user: Optio
     run.data["pclink_events"] = evs[:40]
 
 
-def _user_feedback(sim: Simulator, run: ScenarioRun, seq0: int, required: bool, wait: float = 6.0) -> list:
+PCLINK_NOTIFY_REPEAT_SECONDS = 30.0   # PC Link shows the same rule's message at most this often (rules.py)
+
+
+def _user_feedback(sim: Simulator, run: ScenarioRun, seq0: int, required: bool, wait: float = 6.0,
+                   t0: Optional[float] = None) -> list:
     """What the user was shown since ``seq0``.  PC Link's message may come a moment after the close, and
-    notifications are read once a second: when one is required, it gets ``wait`` seconds more."""
+    notifications are read once a second: when one is required, it gets ``wait`` seconds more.  PC Link
+    repeats the same message at most every 30 seconds: with one shown that shortly before ``t0`` (the
+    scenario's start), nothing new is what is expected - not tested, rather than a warning."""
     end = time.monotonic() + (wait if required else 0.0)
     seen = sim.events.query(seq0, {"kind": ["notification", "dialog"]})
     while required and not seen and time.monotonic() < end:
@@ -3145,6 +3151,14 @@ def _user_feedback(sim: Simulator, run: ScenarioRun, seq0: int, required: bool, 
     told = [{"kind": e["kind"], "at": e["at"], "title": e.get("title"), "text": e.get("text"),
              "from": e.get("app") or e.get("process")} for e in seen]
     run.data["user_was_shown"] = told
+    if required and not told and t0 is not None:
+        before = [e for e in sim.events.query(0, {"kind": ["notification", "dialog"]})
+                  if e["seq"] <= seq0 and t0 - PCLINK_NOTIFY_REPEAT_SECONDS - 5 <= e["t"] <= t0]
+        if before:
+            run.check("the user was told (notification or message box)", None,
+                      f"nothing new - PC Link repeats a message at most every {PCLINK_NOTIFY_REPEAT_SECONDS:g} s, "
+                      f"and showed {before[-1].get('title')!r} at {before[-1]['at'][11:19]}")
+            return told
     if required:
         run.check("the user was told (notification or message box)", bool(told),
                   "; ".join(f"{t['title']}: {t['text']}" for t in told[:5]) or "nothing was shown", severity="warn")
@@ -3166,6 +3180,9 @@ def sc_smoke(sim: Simulator, run: ScenarioRun, p: dict) -> None:
     key = None
     if base:
         status, health = sim.pclink.request("GET", "/api/health", auth=False)
+        if status == 401 and sim.pclink.token:
+            # workplace mode (or api.read_token): every read needs a token, also from this PC
+            status, health = sim.pclink.request("GET", "/api/health")
         ok = status == 200 and isinstance(health, dict) and bool(health.get("ok"))
         run.check("API health", ok, f"HTTP {status}: version {dig(health, 'version')}, degraded "
                                     f"{dig(health, 'degraded')}, tick failures {dig(health, 'tick_failures')}")
@@ -3427,7 +3444,7 @@ def sc_blocked_app(sim: Simulator, run: ScenarioRun, p: dict) -> None:
     else:
         run.check(f"still running after {timeout:g} s", not ev, ev.get("meaning") if ev else "running")
     _check_close_logged(sim, run, t0, key, name, expect == "closed")
-    _user_feedback(sim, run, seq0, expect == "closed")
+    _user_feedback(sim, run, seq0, expect == "closed", t0=t0)
     locks = sim.events.query(seq0, {"kind": "session", "change": "lock"})
     if locks:
         run.note(f"the session was locked at {locks[0]['at']} (PC Link escalates to a lock when closing fails)")
@@ -3481,7 +3498,7 @@ def sc_blocked_site(sim: Simulator, run: ScenarioRun, p: dict) -> None:
     titles = sim.events.query(seq0, {"kind": "title_changed", "id": res["id"]})
     run.data["titles"] = [e.get("new") for e in titles]
     _check_close_logged(sim, run, t0, key, res.get("name") or "", expect == "closed")
-    _user_feedback(sim, run, seq0, expect == "closed")
+    _user_feedback(sim, run, seq0, expect == "closed", t0=t0)
     locks = sim.events.query(seq0, {"kind": "session", "change": "lock"})
     if locks:
         run.note(f"the session was locked at {locks[0]['at']}")

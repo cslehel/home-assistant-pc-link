@@ -79,7 +79,26 @@ def _typed_user32():
     u.FindWindowExW.restype = wintypes.HWND
     u.LockWorkStation.argtypes = []
     u.LockWorkStation.restype = wintypes.BOOL
+    u.IsWindowVisible.argtypes = [wintypes.HWND]
+    u.IsWindowVisible.restype = wintypes.BOOL
+    u.IsWindow.argtypes = [wintypes.HWND]
+    u.IsWindow.restype = wintypes.BOOL
     return u
+
+
+def shown_front(front: int, front_visible: bool, last_shown: int, last_shown_visible: bool) -> int:
+    """The window to report as the one in front (pure; unit-tested).
+
+    Windows can give the front to a window nobody sees - a vendor tool's hidden window (a
+    laptop's on-screen display) - and keep it there until the next click.  Reporting it made
+    that tool the user's program; the window they last had in front is still what is on the
+    screen, so that one is reported while it is still shown.  Without one, the hidden window
+    is reported as before."""
+    if not front or front_visible:
+        return front
+    if last_shown and last_shown != front and last_shown_visible:
+        return last_shown
+    return front
 
 
 def _window_title(user32, hwnd) -> str:
@@ -214,6 +233,7 @@ class Win32Activity:
         self.last_hwnd: int = 0
         self.last_created: float = 0.0   # creation time of the last reported foreground process
         self.last_frame_pid: int = 0     # the ApplicationFrameHost pid when the foreground is a Store app
+        self._last_shown: int = 0        # the last window in front that could be seen (shown_front)
         if _IS_WIN:
             self._user32 = _typed_user32()
             self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -292,6 +312,13 @@ class Win32Activity:
         if not _IS_WIN:
             return None
         hwnd = self._user32.GetForegroundWindow()
+        if hwnd:
+            if self._user32.IsWindowVisible(hwnd):
+                self._last_shown = int(hwnd)
+            else:
+                last = self._last_shown
+                hwnd = shown_front(int(hwnd), False, last,
+                                   bool(last and self._user32.IsWindow(last) and self._user32.IsWindowVisible(last)))
         self.last_hwnd = int(hwnd or 0)
         self.last_frame_pid = 0
         if not hwnd:

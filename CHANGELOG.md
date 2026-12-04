@@ -4,6 +4,48 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [0.6.7] - 2026-12-04
+
+### Install
+
+- **Standalone Windows version:** update from the *PC Link update* entity in
+  Home Assistant, or download `PCLink-0.6.7-windows-x64.zip` below,
+  right-click it, choose **Properties**, tick **Unblock**, extract it and run
+  **install.cmd**. Details:
+  [installation guide](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/INSTALL.md).
+- **Home Assistant:** the integration did not change; updating it is optional.
+  The new sensor comes from the PC.
+
+### Added
+
+- **A warning when a child's account is an administrator.** Such an account
+  can stop PC Link with one "Yes" in a UAC prompt, whatever PC Link does. The
+  PC's new **Monitored account is an administrator** problem sensor turns on
+  and names the accounts in its `accounts` attribute; each user's state says
+  `administrator`, and the event log records `admin_account`. The accounts PC
+  Link manages are checked (in workplace mode: the ones it records) every 10
+  minutes and after a configuration reload. Make them standard accounts.
+
+### Fixed
+
+- **A blocked site or program could stay up to 5 seconds longer than needed.**
+  The service looked at what the agent reported only on its next round; now a
+  report with another program or website in front is looked at once.
+- **A hidden window could become the child's program.** Some vendor tools (a
+  laptop's on-screen display) take the front with a window nobody sees and keep
+  it until the next click; it showed as the current app and top app of the day.
+  The window last in front that can be seen is reported instead.
+- **The block message said "It will be closed"** while the tab was already
+  closing: the message and the close arrive together. It now says "It is being
+  closed."
+
+### Changed
+
+- **User simulator** 1.0.1 (`tools/usersim`, for testing): the smoke check
+  reads PC Link's health with the token where every read needs one (workplace
+  mode); no new message within PC Link's 30 seconds between repeats of the same
+  message is reported as such, not as a warning.
+
 ## [0.6.6] - 2026-12-04
 
 ### Install
