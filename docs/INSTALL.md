@@ -243,8 +243,10 @@ updates:
 ```
 
 The PC asks GitHub for the latest release of `repository`, downloads its
-`PCLink-<version>-windows-x64.zip`, checks it against the SHA-256 GitHub
-publishes for the file, unpacks it into the administrators-only data folder,
+`PCLink-<version>-windows-x64.zip` (a download that stalls or drops is tried
+again by itself, up to five times, going on where it stopped; the *PC Link
+update* entity's `retry` attribute says so meanwhile), checks it against the
+SHA-256 GitHub publishes for the file, unpacks it into the administrators-only data folder,
 checks that the package is the announced version and newer than the installed
 one (its `VERSION` file), checks its code signature and runs the package's own
 `install.ps1`. The service restarts during the

@@ -4,6 +4,29 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [0.6.1] - 2026-12-04
+
+### Install
+
+- **Standalone Windows version:** download `PCLink-0.6.1-windows-x64.zip`
+  below, right-click it, choose **Properties**, tick **Unblock**, extract it
+  and run **install.cmd**. An installed copy is upgraded in place and keeps
+  its configuration; a PC with 0.4.x or newer updates itself (the *PC Link
+  update* entity in Home Assistant). The download of *this* update is still
+  made by the version you have: if it stalls, choose *Install* again.
+  Details: [installation guide](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/INSTALL.md).
+- **Home Assistant:** the integration did not change; updating it is optional.
+
+### Fixed
+
+- **An update download that stalls no longer fails the update.** A download
+  that stops (no data for 30 seconds, a dropped connection, a busy server) is
+  tried again by itself, up to five times within the download's 45 minutes,
+  and goes on where it stopped instead of starting over. The *PC Link update*
+  entity's `retry` attribute says when it does. What another try cannot mend -
+  a wrong checksum, a redirect away from GitHub, a certificate that does not
+  verify, a missing file - still ends the update at once.
+
 ## [0.6.0] - 2026-12-04
 
 ### Install

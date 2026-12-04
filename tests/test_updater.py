@@ -194,3 +194,189 @@ def test_orchestrator_commands():
     assert fake.calls == ["check", "install", "install"]
     orch.updater = None
     assert orch.api_command({"action": "pclink_update_check"})["ok"] is False
+
+
+# -- the download is tried again, going on where it stopped -----------------------------------------------------------
+
+class _Flaky:
+    """One answer from GitHub's download server: ``data`` in pieces, then ``fail`` (a stall, a reset)."""
+
+    def __init__(self, data, fail=None, status=200, content_range=None, piece=4096):
+        self.data, self.fail, self.status, self.piece = data, fail, status, piece
+        self.headers = {"Content-Range": content_range} if content_range else {}
+
+    def read1(self, n=-1):
+        if not self.data:
+            if self.fail is not None:
+                exc, self.fail = self.fail, None
+                raise exc
+            return b""
+        out, self.data = self.data[:min(n, self.piece)], self.data[min(n, self.piece):]
+        return out
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _asset(data):
+    return {"browser_download_url": "https://github.com/o/r/releases/download/v0.4.0/PCLink.zip", "size": len(data),
+            "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+
+
+def _serve(monkeypatch, answers):
+    """``_open`` answering from ``answers`` (functions of the Range asked for) and noting what was asked."""
+    asked = []
+
+    def fake_open(url, accept, token=None, extra=None):
+        asked.append((extra or {}).get("Range"))
+        answer = answers[len(asked) - 1]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer(asked[-1])
+
+    monkeypatch.setattr(up, "_open", fake_open)
+    monkeypatch.setattr(up, "RETRY_DELAYS", (0, 0, 0, 0))
+    return asked
+
+
+def test_a_stalled_download_goes_on_where_it_stopped(tmp_path, monkeypatch):
+    import socket
+
+    data = os.urandom(200 * 1024)
+    cut = 70 * 1024
+    asked = _serve(monkeypatch, [
+        lambda rng: _Flaky(data[:cut], fail=socket.timeout("The read operation timed out")),
+        lambda rng: _Flaky(data[cut:], status=206, content_range=f"bytes {cut}-{len(data) - 1}/{len(data)}"),
+    ])
+    upd, _ = make()
+    notes = []
+    real_wait = upd._stop.wait
+    monkeypatch.setattr(upd._stop, "wait", lambda t=None: (notes.append(upd._retry_note), real_wait(0))[1])
+    upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert (tmp_path / "d.zip").read_bytes() == data
+    assert asked == [None, f"bytes={cut}-"]
+    assert "stopped at 35%" in notes[0] and "try 2 of 5" in notes[0] and "timed out" in notes[0]
+    assert upd._retry_note is None
+
+
+def test_a_server_that_ignores_the_range_is_read_from_the_start(tmp_path, monkeypatch):
+    data = os.urandom(50 * 1024)
+    asked = _serve(monkeypatch, [
+        lambda rng: _Flaky(data[:10000], fail=ConnectionResetError("reset by peer")),
+        lambda rng: _Flaky(data, status=200),                                       # the whole file again
+    ])
+    upd, _ = make()
+    upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert (tmp_path / "d.zip").read_bytes() == data and asked == [None, "bytes=10000-"]
+
+
+def test_another_part_than_asked_for_starts_over(tmp_path, monkeypatch):
+    data = os.urandom(50 * 1024)
+    asked = _serve(monkeypatch, [
+        lambda rng: _Flaky(data[:10000], fail=TimeoutError("stalled")),
+        lambda rng: _Flaky(data[5000:], status=206, content_range=f"bytes 5000-{len(data) - 1}/{len(data)}"),
+        lambda rng: _Flaky(data, status=200),
+    ])
+    upd, _ = make()
+    upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert (tmp_path / "d.zip").read_bytes() == data and asked == [None, "bytes=10000-", None]
+
+
+def test_busy_servers_and_dropped_networks_are_tried_again(tmp_path, monkeypatch):
+    import io
+    import urllib.error
+
+    data = os.urandom(20 * 1024)
+    busy = urllib.error.HTTPError("https://x", 503, "busy", {}, io.BytesIO())
+    asked = _serve(monkeypatch, [busy, urllib.error.URLError(OSError("network is unreachable")),
+                                 lambda rng: _Flaky(data)])
+    upd, _ = make()
+    upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert (tmp_path / "d.zip").read_bytes() == data and len(asked) == 3
+
+
+def test_everything_arrived_before_the_connection_dropped(tmp_path, monkeypatch):
+    data = os.urandom(8 * 1024)
+    asked = _serve(monkeypatch, [lambda rng: _Flaky(data, fail=ConnectionResetError("reset after the last byte"))])
+    upd, _ = make()
+    upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert (tmp_path / "d.zip").read_bytes() == data and asked == [None]   # no range request for nothing
+
+
+def test_what_another_try_cannot_mend_is_not_tried_again(tmp_path, monkeypatch):
+    import io
+    import ssl
+    import urllib.error
+
+    data = os.urandom(8 * 1024)
+    for answer, error in ((urllib.error.HTTPError("https://x", 404, "gone", {}, io.BytesIO()), urllib.error.HTTPError),
+                          (up.RefusedRedirect("refusing redirect to evil.example"), up.RefusedRedirect),
+                          (urllib.error.URLError(ssl.SSLCertVerificationError("bad certificate")), urllib.error.URLError)):
+        asked = _serve(monkeypatch, [answer, lambda rng: _Flaky(data)])
+        upd, _ = make()
+        with pytest.raises(error):
+            upd._download(_asset(data), str(tmp_path / "d.zip"))
+        assert len(asked) == 1
+    asked = _serve(monkeypatch, [lambda rng: _Flaky(data), lambda rng: _Flaky(data)])
+    upd, _ = make()
+    bad = dict(_asset(data), digest="sha256:" + "0" * 64)
+    with pytest.raises(ValueError, match="checksum"):
+        upd._download(bad, str(tmp_path / "d.zip"))
+    assert len(asked) == 1
+
+
+def test_the_download_gives_up_after_its_tries(tmp_path, monkeypatch):
+    data = os.urandom(8 * 1024)
+    asked = _serve(monkeypatch, [lambda rng: _Flaky(b"", fail=TimeoutError("stalled"))] * up.DOWNLOAD_ATTEMPTS)
+    upd, _ = make(tmp_path=tmp_path / "update")
+    with pytest.raises(up.DownloadFailed, match=f"after {up.DOWNLOAD_ATTEMPTS} tries"):
+        upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert len(asked) == up.DOWNLOAD_ATTEMPTS
+
+
+def test_stopping_ends_the_wait_for_another_try(tmp_path, monkeypatch):
+    data = os.urandom(8 * 1024)
+    _serve(monkeypatch, [lambda rng: _Flaky(b"", fail=TimeoutError("stalled")), lambda rng: _Flaky(data)])
+    upd, _ = make()
+    upd._stop.set()
+    with pytest.raises(up.DownloadFailed, match="stopping"):
+        upd._download(_asset(data), str(tmp_path / "d.zip"))
+
+
+def test_retry_shows_in_the_update_entity(tmp_path, monkeypatch):
+    data = os.urandom(8 * 1024)
+    seen = []
+    _serve(monkeypatch, [lambda rng: _Flaky(data[:4096], fail=TimeoutError("stalled")),
+                         lambda rng: _Flaky(data[4096:], status=206, content_range=f"bytes 4096-8191/8192")])
+    upd, _ = make()
+    upd._status = "downloading"
+    real_wait = upd._stop.wait
+    monkeypatch.setattr(upd._stop, "wait", lambda t=None: (seen.append(upd.snapshot()["pclink_update_info"]["retry"]),
+                                                          real_wait(0))[1])
+    upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert seen and seen[0].startswith("the download stopped at 50%")
+    assert upd.snapshot()["pclink_update_info"]["retry"] is None
+
+
+def test_worth_retrying_and_range_start():
+    import http.client
+    import io
+    import socket
+    import ssl
+    import urllib.error
+
+    for exc in (socket.timeout("t"), TimeoutError("t"), ConnectionResetError(), http.client.IncompleteRead(b""),
+                http.client.RemoteDisconnected("x"), ssl.SSLEOFError(), urllib.error.URLError("dns"),
+                urllib.error.HTTPError("u", 503, "m", {}, io.BytesIO()), urllib.error.HTTPError("u", 429, "m", {}, io.BytesIO())):
+        assert up.worth_retrying(exc), exc
+    for exc in (up.DeadlineExceeded("all"), up.RefusedRedirect("evil"), ValueError("checksum"), OSError("disk full"),
+                urllib.error.HTTPError("u", 404, "m", {}, io.BytesIO()), ssl.SSLCertVerificationError("cert"),
+                urllib.error.URLError(ssl.SSLCertVerificationError("cert")), up.DownloadFailed("all tries")):
+        assert not up.worth_retrying(exc), exc
+    assert up.range_start("bytes 1000-1999/5000") == 1000
+    assert up.range_start("bytes 0-9/*") == 0
+    for bad in (None, "", "bytes */5000", "items 1-2/3", "bytes x-9/10"):
+        assert up.range_start(bad) is None

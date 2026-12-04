@@ -32,11 +32,14 @@ a failed update is reported instead of staying "installing" for ever.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -66,6 +69,8 @@ TIMEOUT = 30                          # seconds one network read may wait
 METADATA_DEADLINE = 120               # seconds a release lookup may take in all
 DOWNLOAD_DEADLINE = 45 * 60           # seconds the download may take in all (a server that sends a byte now and then
                                       # would otherwise hold it, and with it the update, for ever)
+DOWNLOAD_ATTEMPTS = 5                 # tries of the download in all; each one goes on where the last one stopped
+RETRY_DELAYS = (5, 15, 45, 90)        # seconds before the 2nd, 3rd, ... try (all within DOWNLOAD_DEADLINE)
 SUMMARY_CHARS = 255  # Home Assistant's limit for an update entity's release summary
 NOTES_CHARS = 4000   # of the release notes kept for Home Assistant's "release notes" view
 VERSION_FILE = "VERSION"             # in the package: the version it is, one line (covered by the signed catalog)
@@ -129,6 +134,45 @@ def read_install_result(path: Optional[str]) -> Optional[dict[str, Any]]:
             "rolled_back": bool(data.get("rolled_back")), "ts": ts}
 
 
+class DeadlineExceeded(TimeoutError):
+    """The whole transfer took longer than it may: not tried again (one read timing out is)."""
+
+
+class RefusedRedirect(urllib.error.URLError):
+    """A redirect away from GitHub: never followed, and never tried again."""
+
+
+class DownloadFailed(OSError):
+    """The download failed on every try."""
+
+
+def worth_retrying(exc: BaseException) -> bool:
+    """Is a failed download worth another try?  A stalled or dropped connection, a busy server or a
+    network that is gone for a moment are; a refused redirect, a certificate that does not verify,
+    a missing file, a download that is wrong or too large, and the deadline used up are not."""
+    if isinstance(exc, (DeadlineExceeded, RefusedRedirect, ssl.SSLCertVerificationError)):
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 425, 429, 500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        return not isinstance(exc.reason, ssl.SSLCertVerificationError)
+    return isinstance(exc, (TimeoutError, socket.timeout, ConnectionError, http.client.HTTPException, ssl.SSLError))
+
+
+def range_start(content_range: Optional[str]) -> Optional[int]:
+    """Where a partial answer starts: ``bytes 1000-1999/5000`` -> 1000; None when it says nothing usable."""
+    match = re.match(r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", str(content_range or ""))
+    return int(match.group(1)) if match else None
+
+
+def _header(resp: Any, name: str) -> Optional[str]:
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        return headers.get(name)
+    getheader = getattr(resp, "getheader", None)
+    return getheader(name) if getheader else None
+
+
 def _allowed_download(url: str) -> bool:
     parts = urllib.parse.urlsplit(url)
     host = (parts.hostname or "").lower()
@@ -138,7 +182,7 @@ def _allowed_download(url: str) -> bool:
 class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if not _allowed_download(newurl):
-            raise urllib.error.URLError(f"refusing redirect to {urllib.parse.urlsplit(newurl).netloc}")
+            raise RefusedRedirect(f"refusing redirect to {urllib.parse.urlsplit(newurl).netloc}")
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new is not None and urllib.parse.urlsplit(newurl).hostname != urllib.parse.urlsplit(req.full_url).hostname:
             # the token is for api.github.com only; the storage host a download redirects to must not see it
@@ -147,8 +191,8 @@ class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
         return new
 
 
-def _open(url: str, accept: str, token: Optional[str] = None):
-    headers = {"User-Agent": f"pclink/{__version__}", "Accept": accept}
+def _open(url: str, accept: str, token: Optional[str] = None, extra: Optional[dict[str, str]] = None):
+    headers = {"User-Agent": f"pclink/{__version__}", "Accept": accept, **(extra or {})}
     if token and (urllib.parse.urlsplit(url).hostname or "").lower() == "api.github.com":
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers)
@@ -165,7 +209,7 @@ def _chunks(resp, seconds: float, size: int = 256 * 1024):
     read = getattr(resp, "read1", None) or resp.read
     while True:
         if time.monotonic() > deadline:
-            raise TimeoutError(f"the transfer took longer than {int(seconds)} s")
+            raise DeadlineExceeded(f"the transfer took longer than {int(seconds)} s")
         chunk = read(size)
         if not chunk:
             return
@@ -247,6 +291,7 @@ class SelfUpdate:
         self._announced: Optional[str] = None
         self._notes: Optional[str] = None                     # the release's notes (the body on GitHub, cut)
         self._percentage: Optional[int] = None                # how far the download is, while there is one
+        self._retry_note: Optional[str] = None                # the download stopped and is tried again (while waiting)
         self._last_install: Optional[dict[str, Any]] = None   # the installer's last result (install-result.json)
         self._failed_version: Optional[str] = None            # not installed again without being asked
         self._installing_since: Optional[float] = None        # time.time() when the installer was started
@@ -311,6 +356,7 @@ class SelfUpdate:
                     "auto_install": bool(self.cfg.auto_install),
                     "repository": self.cfg.repository,
                     "signature": self._signature_note,
+                    "retry": self._retry_note if self._status == "downloading" else None,
                     "last_install": self._last_install_public(),
                 },
             }
@@ -481,6 +527,12 @@ class SelfUpdate:
             pass
 
     def _download(self, asset: dict[str, Any], target: str) -> None:
+        """Download the release's zip to ``target`` and check it against the SHA-256 GitHub published.
+
+        A connection that stalls or drops, or a busy server, does not end the update: it is tried
+        again (``DOWNLOAD_ATTEMPTS`` times, ``RETRY_DELAYS`` apart, all within ``DOWNLOAD_DEADLINE``),
+        going on where it stopped (an HTTP range request).  A server that sends the whole file again
+        instead is read from the start; the checksum covers the result either way."""
         token = self.cfg.github_token
         # a private repository serves its files only through the API, with the token
         url = str((asset.get("url") if token else None) or asset.get("browser_download_url") or "")
@@ -489,22 +541,65 @@ class SelfUpdate:
         digest = str(asset.get("digest") or "")
         if not digest.lower().startswith("sha256:"):
             raise ValueError("GitHub published no SHA-256 for this download; install it by hand")
-        sha = hashlib.sha256()
-        size = 0
         try:
             total = int(asset.get("size") or 0)
         except (TypeError, ValueError):
             total = 0
         self._percentage = 0 if total > 0 else None
-        with _open(url, "application/octet-stream", token) as resp, open(target, "wb") as fh:
-            for chunk in _chunks(resp, DOWNLOAD_DEADLINE):
-                size += len(chunk)
-                if size > MAX_DOWNLOAD:
-                    raise ValueError("the download is larger than expected")
-                sha.update(chunk)
-                fh.write(chunk)
-                if total > 0:
-                    self._percentage = min(100, size * 100 // total)
+        self._retry_note = None
+        sha, size = hashlib.sha256(), 0
+        deadline = time.monotonic() + DOWNLOAD_DEADLINE
+        attempt = 0
+        with open(target, "wb") as fh:
+            while True:
+                attempt += 1
+                restart = False
+                if total > 0 and size == total:   # everything arrived before the connection went: nothing to ask for
+                    break
+                try:
+                    if size:
+                        opened = _open(url, "application/octet-stream", token, {"Range": f"bytes={size}-"})
+                    else:
+                        opened = _open(url, "application/octet-stream", token)
+                    with opened as resp:
+                        if size:
+                            status = int(getattr(resp, "status", None) or getattr(resp, "code", None) or 200)
+                            if not (status == 206 and range_start(_header(resp, "Content-Range")) == size):
+                                # the whole file again (200), or another part of it: from the start
+                                fh.seek(0)
+                                fh.truncate()
+                                sha, size = hashlib.sha256(), 0
+                                self._percentage = 0 if total > 0 else None
+                                restart = status != 200
+                        if not restart:
+                            for chunk in _chunks(resp, max(0.0, deadline - time.monotonic())):
+                                size += len(chunk)
+                                if size > MAX_DOWNLOAD:
+                                    raise ValueError("the download is larger than expected")
+                                sha.update(chunk)
+                                fh.write(chunk)
+                                if total > 0:
+                                    self._percentage = min(100, size * 100 // total)
+                    if not restart:
+                        break
+                    if attempt >= DOWNLOAD_ATTEMPTS:
+                        raise DownloadFailed(f"the server did not send the rest of the download (after {attempt} tries)")
+                except Exception as exc:  # noqa: BLE001 - sorted out right here
+                    if not worth_retrying(exc) or time.monotonic() >= deadline:
+                        raise
+                    if attempt >= DOWNLOAD_ATTEMPTS:
+                        raise DownloadFailed(f"{exc} (after {attempt} tries)") from exc
+                    delay = min(RETRY_DELAYS[min(attempt - 1, len(RETRY_DELAYS) - 1)],
+                                max(0.0, deadline - time.monotonic()))
+                    where = f"{size * 100 // total}%" if total > 0 else f"{size} bytes"
+                    with self._lock:
+                        self._retry_note = (f"the download stopped at {where} ({exc or type(exc).__name__}); trying "
+                                            f"again in {delay:g} s, try {attempt + 1} of {DOWNLOAD_ATTEMPTS}")
+                    log.warning("update download: %s", self._retry_note)
+                    if self._stop.wait(delay):
+                        raise DownloadFailed("PC Link is stopping") from exc
+        with self._lock:
+            self._retry_note = None
         if sha.hexdigest().lower() != digest.split(":", 1)[1].strip().lower():
             raise ValueError("the download does not match the checksum GitHub published")
 
