@@ -305,6 +305,11 @@ Everything is grouped under one HA **device** named after the PC. Its entities:
   running in a user's session through the PC's API. Switching it on needs the
   admin token (enter `api.admin_token` in the integration). It switches itself
   off after 8 hours; the `until` attribute says when.
+- `select` **PC Link mode**: *parental* or *workplace*
+  ([Switching modes](WORKPLACE.md#switching-modes)). Disabled until you enable
+  the entity, since workplace mode switches all parental control off. Choosing
+  a mode needs the admin token; the PC changes the `mode:` line of its
+  `config.yaml`.
 - `button` shut down, reboot, sleep, hibernate, cancel shutdown, lock all
   sessions, **Reload configuration**, **Launch/Close <app>** for each entry in
   `apps:`, plus any custom commands.

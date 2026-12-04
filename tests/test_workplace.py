@@ -17,8 +17,8 @@ import yaml
 
 from pclink.agent import main as agent_main
 from pclink.agent.tray import menu_entries
-from pclink.api import ApiServer
-from pclink.config import ApiConfig, Config, ConfigError, WorkplaceConfig, parse_workplace
+from pclink.api import ApiServer, is_admin_command
+from pclink.config import ApiConfig, Config, ConfigError, WorkplaceConfig, parse_workplace, text_with_mode
 from pclink.core import SETTING_MODE, Orchestrator
 from pclink.models import Activity, AgentReport, ForegroundInfo, MediaInfo
 from pclink.store import Store
@@ -413,6 +413,76 @@ def test_reload_switches_the_mode_and_the_my_data_server(tmp_path):
     assert orch.reload_config(config("device: {name: PC}\n"))["ok"]
     assert orch.my_data_server is None and stopped == [47393, 47400]
     assert orch.my_data_links.user(link) is None and orch.api_my_data(link) is None
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("# PC Link\ndevice: {name: X}\nmode: parental    # set by hand\nmultiseat:\n  mode: auto\n",
+     "# PC Link\ndevice: {name: X}\nmode: workplace    # set by hand\nmultiseat:\n  mode: auto\n"),
+    ("mode: 'parental'\ndevice: {name: X}\n", "mode: workplace\ndevice: {name: X}\n"),
+    ("mode:\ndevice: {name: X}\n", "mode: workplace\ndevice: {name: X}\n"),
+    ("# header\n\n---\ndevice: {name: X}\n", "# header\n\n---\nmode: workplace\ndevice: {name: X}\n"),
+    ("device: {name: X}", "mode: workplace\ndevice: {name: X}"),
+    ("# nothing set yet\n", "# nothing set yet\nmode: workplace\n"),
+])
+def test_the_mode_line_is_changed_and_nothing_else(text, expected):
+    assert text_with_mode(text, "Workplace") == expected
+
+
+@pytest.mark.parametrize("text, mode, message", [
+    ("mode: parental\nmode: parental\n", "workplace", "twice"),
+    ("device: [1, 2\n", "workplace", "not valid YAML"),
+    ("- a\n- b\n", "workplace", "mapping"),
+    ("device: {name: X}\n", "office", "parental or workplace"),
+])
+def test_a_mode_that_cannot_be_set_safely_is_refused(text, mode, message):
+    with pytest.raises(ConfigError, match=message):
+        text_with_mode(text, mode)
+
+
+def test_the_mode_is_switched_from_home_assistant_through_config_yaml(tmp_path):
+    parental = WORKPLACE_YAML.replace("mode: workplace", "mode: parental   # the family PC")
+    path = tmp_path / "config.yaml"
+    path.write_text(parental, encoding="utf-8")
+    store = Store(":memory:")
+    orch, sessions, api, agents = build(MONDAY, text=parental, store=store)
+    orch.cfg.source_path = str(path)
+    orch._config_mtime = orch._stat_config()
+    orch.tick()
+    assert store.get_setting(Store.GLOBAL, SETTING_MODE) == "parental"
+    select = next(e for e in orch.api_entities()["entities"] if e["key"] == "pclink_mode")
+    assert select["platform"] == "select" and select["options"] == ["parental", "workplace"]
+    assert select["enabled"] is False and select["value"] == "mode"   # enabled in Home Assistant first
+
+    result = orch.dispatch("pclink_mode", "workplace")
+    assert result["ok"] and result["changed"] and orch.cfg.workplace_mode
+    written = path.read_text(encoding="utf-8")
+    assert "mode: workplace   # the family PC" in written and "kevin" in written   # the rest as it was
+    step(orch, sessions)
+    assert ("pc", "mode_changed") in api.events and api.pc["mode"] == "workplace"
+    assert any(e["kind"] == "mode_set" for e in store.recent_events(20))
+    assert orch.dispatch("pclink_mode", "workplace") == {"ok": True, "mode": "workplace", "changed": False}
+
+    back = orch.api_command({"action": "set_mode", "mode": "parental"})   # back again, from workplace mode
+    assert back["ok"] and back["changed"] and not orch.cfg.workplace_mode
+    assert "mode: parental   # the family PC" in path.read_text(encoding="utf-8")
+    assert orch.api_command({"action": "set_mode", "mode": "office"})["ok"] is False
+
+
+def test_the_mode_cannot_be_switched_without_a_file_or_with_a_broken_one(tmp_path):
+    orch, *_ = build(MONDAY)
+    orch.cfg.source_path = None
+    assert "config file" in orch.dispatch("pclink_mode", "parental")["error"]
+    path = tmp_path / "config.yaml"
+    path.write_text("mode: workplace\nmode: workplace\n", encoding="utf-8")
+    orch.cfg.source_path = str(path)
+    refused = orch.dispatch("pclink_mode", "parental")
+    assert refused["ok"] is False and "by hand" in refused["error"] and orch.cfg.workplace_mode
+    assert path.read_text(encoding="utf-8") == "mode: workplace\nmode: workplace\n"
+
+
+def test_switching_the_mode_needs_the_admin_token():
+    assert is_admin_command({"action": "set_mode", "mode": "workplace"})
+    assert is_admin_command({"action": "set", "entity": "pclink_mode", "value": "parental"})
 
 
 def test_switching_back_to_parental_mode_restores_its_entities():

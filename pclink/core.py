@@ -31,8 +31,8 @@ from typing import Any, Callable, Optional
 
 from . import __version__, usersim_relay
 from .activity import ActivityClassifier
-from .config import (AppLauncher, AppRule, Config, ConfigError, CustomCommand, UserPolicy, WorkplaceConfig, check_rule_ids,
-                     parse_rule)
+from .config import (MODES, AppLauncher, AppRule, Config, ConfigError, CustomCommand, UserPolicy, WorkplaceConfig,
+                     check_rule_ids, parse_rule, text_with_mode)
 from .entities import PC_TRIGGERS, TAMPER_REASONS, USER_TRIGGERS, Entity, EntityFactory, SlugRegistry, catalog_hash
 from .fleet import FleetTracker
 from .logonblock import valid_account_name
@@ -65,6 +65,8 @@ LOCK_CONFIRM_SECONDS = 10.0          # the agent gets this long to lock before a
 LOCK_RETRY_SECONDS = 30.0            # a seat that could not be locked is not tried again sooner
 UNKNOWN_SITE_CONFIRM_SECONDS = 5.0    # a web app's site unknown this long (same window) before focus mode acts on it
 CLOSE_ESCALATE_SECONDS = 30.0        # a window that is still there this long after being closed gets the next, harder step
+CLOSE_REPEAT_SECONDS = 2.5           # a close is not asked again sooner (at least one agent poll more): the agent's
+                                     # answer wakes the loop at once, before its next report can say the window went
 AGENT_EXIT_WINDOW = 600.0             # an agent that exits more than AGENT_EXIT_LIMIT times within this is being killed
 AGENT_EXIT_LIMIT = 2
 TAMPER_REPEAT_SECONDS = 600.0         # the same reason is announced again at most this often
@@ -823,6 +825,33 @@ class Orchestrator:
             self._perform_resync()
         return {"ok": True, "changed": changed, "workplace": self.workplace_details()}
 
+    def set_mode(self, mode: Any) -> dict[str, Any]:
+        """Switch between parental and workplace mode from Home Assistant (``set_mode``, the
+        ``pclink_mode`` select; the API lets only the admin token send it).  The ``mode:`` line
+        of config.yaml is changed - the file stays what is in force, for whoever reads it - and
+        the file is reloaded as after an edit by hand; the next tick does the rest (logins
+        given back, ``mode_changed``)."""
+        wanted = str(mode or "").strip().lower()
+        if wanted not in MODES:
+            return {"ok": False, "error": f"mode must be {' or '.join(MODES)}"}
+        previous = self.cfg.mode
+        if wanted == previous:
+            return {"ok": True, "mode": wanted, "changed": False}
+        path = self.cfg.source_path
+        if not path or not os.path.isfile(path):
+            return {"ok": False, "error": "the service was started without a config file to change"}
+        try:
+            text = text_with_mode(self.api_config_text(), wanted)
+        except (ConfigError, OSError) as exc:
+            return {"ok": False, "error": str(exc)}
+        result = self.api_config_write(text)
+        if not result.get("ok"):
+            log.error("mode could not be switched to %s: %s", wanted, result.get("error"))
+            return result
+        log.warning("mode set to %s from Home Assistant / the API (config.yaml changed)", wanted)
+        self.store.log_event(None, "mode_set", f"{previous} -> {wanted} (config.yaml changed through the API)")
+        return dict(result, mode=wanted, changed=True)
+
     def workplace_details(self) -> dict[str, Any]:
         """What counts as work and when activity is recorded, as in force (the PC's state)."""
         wp = self.wp
@@ -1562,7 +1591,8 @@ class Orchestrator:
                 "key": key, "step": "tab" if decision.close_tab else "process", "since": mono,
                 "failed": 0, "announced": False, "session": session.session_id}
         elif closing["step"] != "lock" and (mono - closing["since"] >= CLOSE_ESCALATE_SECONDS or closing["failed"] >= 2):
-            closing.update(step="process" if closing["step"] == "tab" else "lock", since=mono, failed=0, announced=False)
+            closing.update(step="process" if closing["step"] == "tab" else "lock", since=mono, failed=0, announced=False,
+                           asked=None)
         if closing["step"] == "lock":
             if not closing["announced"]:
                 closing["announced"] = True
@@ -1571,6 +1601,11 @@ class Orchestrator:
                 self._emit_user_event(user, "app_close_failed", rule=decision.slug, app=fg.name)
             self._lock_session(session.session_id, enforce=True)
             return
+        # Not again on a tick the agent's own answer woke: the report it would act on is from before
+        # the close, and "nothing there to close" would count as a failure (tab, browser, lock in 0.2 s).
+        asked = closing.get("asked")
+        if asked is not None and mono - asked < max(CLOSE_REPEAT_SECONDS, self.cfg.agent.poll_seconds + 0.5):
+            return
         tab = closing["step"] == "tab"
         message = {"type": "close", "pid": fg.pid, "name": fg.name, "title": fg.title, "tab": tab, "reason": decision.title}
         if fg.created:
@@ -1578,6 +1613,7 @@ class Orchestrator:
         if not self._send_agent([session.session_id], message):
             log.info("cannot close %s for %s: no agent in session %s", fg.name, user, session.session_id)
             return
+        closing["asked"] = mono
         if not closing["announced"]:
             closing["announced"] = True
             self.store.log_event(user, "app_close", f"{fg.name} ({'tab' if tab else 'process'}) rule={decision.slug}")
@@ -2712,6 +2748,8 @@ class Orchestrator:
             self.reload_config()
         elif object_id == "usersim_relay":   # (on: admin level, the API checks the token)
             return self.set_usersim_relay(usersim_relay.wants_on(payload if isinstance(payload, bool) else text))
+        elif object_id == "pclink_mode":   # (admin level: the API checks the token)
+            return self.set_mode(text)
         elif object_id in WORKPLACE_ENTITY_COMMANDS:   # (admin level: the API checks the token)
             field = WORKPLACE_ENTITY_COMMANDS[object_id]
             return self._set_workplace({field: True if field == "reset" else text})
@@ -2983,6 +3021,9 @@ class Orchestrator:
         if action == "usersim_relay":   # (on: admin level, the API checks the token)
             log.info("JSON command: %s", _redact(data))
             return self.set_usersim_relay(usersim_relay.wants_on(data.get("on", True)), data.get("hours"))
+        if action == "set_mode":   # (admin level: the API checks the token)
+            log.info("JSON command: %s", _redact(data))
+            return self.set_mode(data.get("mode"))
         user = str(data.get("user") or "").strip().lower() or None
         if user is None and data.get("user") is not None:
             # an empty name (a template that rendered to nothing) must not mean "everyone"

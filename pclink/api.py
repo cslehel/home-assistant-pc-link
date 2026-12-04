@@ -117,15 +117,18 @@ NONE, READ, WRITE, ADMIN = 0, 1, 2, 3
 THROTTLED = -1
 
 # JSON commands that amount to running code as SYSTEM (see the module text)
-ADMIN_ACTIONS = ("pclink_update_install", "run", "reload", "set_workplace")
+ADMIN_ACTIONS = ("pclink_update_install", "run", "reload", "set_workplace", "set_mode")
 ADMIN_ENTITIES = ("pclink_update_install", "reload_config",
+                  # parental or workplace mode: the switch turns parental control off or on
+                  "pclink_mode",
                   # workplace mode: what counts as work and when employees are recorded
                   "workplace_hours", "workplace_add_work", "workplace_remove_work", "workplace_reset")
 
 
 def is_admin_command(data: dict[str, Any]) -> bool:
     """Does this JSON command need the admin level (update install, custom command, reload,
-    a ``launch`` with a command line of its own, switching the user simulator relay on)?"""
+    the mode and the work settings, a ``launch`` with a command line of its own, switching the
+    user simulator relay on)?"""
     action = str(data.get("action", "")).lower()
     if action in ADMIN_ACTIONS:
         return True

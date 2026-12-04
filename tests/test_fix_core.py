@@ -515,6 +515,48 @@ def test_a_window_that_will_not_close_is_escalated_to_a_lock():
     assert "app_close_failed" in USER_TRIGGERS
 
 
+def test_a_closed_tab_is_not_escalated_by_answers_about_a_window_already_gone():
+    """ALIEN-17-R4, 0.6.3 (user simulator): a blocked site's tab was closed, then the whole browser was ended and
+    the seat locked, all within 0.2 s.  Every answer of the agent wakes the loop at once, and each of those ticks
+    asked again on the report from before the close; "tab_failed" / "terminated 0" for a window that was already
+    gone counted as failures."""
+    orch, sessions, api, agents = close_setup()
+    orch.timekeeper.set_limit_today("kevin", NOW.date(), 600)
+    orch.store.add_rule("kevin", NOW.date(), "youtube", 3600)
+    report(orch, name="chrome.exe", domain="youtube.com", pid=77, title="YouTube - Google Chrome")
+    gone = False
+
+    def answer(close):
+        nonlocal gone
+        if gone:   # what the agent says once the window is no longer there
+            return "tab_failed" if close["tab"] else "terminated 0"
+        gone = True
+        return "tab_closed" if close["tab"] else "terminated 1"
+
+    tick(orch)
+    answered = 0
+    for _ in range(12):   # the agent answers every request at once; its next report is not in yet
+        for close in agents.of("close")[answered:]:
+            orch.on_agent_message(2, {"type": "closed", "name": close["name"], "pid": close["pid"],
+                                      "result": answer(close)})
+            answered += 1
+        tick(orch, 0.05)
+    assert [c["tab"] for c in agents.of("close")] == [True]
+    assert not orch.store.recent_events(5, kind="app_close_failed")
+    assert not agents.of("lock") and not sessions.disconnected
+    report(orch, name="explorer.exe", pid=5)   # the next report: the window has gone
+    tick(orch)
+    assert orch._users["kevin"].closing is None and len(agents.of("close")) == 1
+
+
+def test_a_window_still_there_is_asked_again_on_the_next_tick():
+    orch, _sessions, _api, agents = close_setup()
+    for _ in range(3):
+        report(orch, name="roblox.exe", pid=9)
+        tick(orch)
+    assert len(agents.of("close")) == 3
+
+
 def test_the_agents_answer_brings_the_next_step_forward():
     orch, _sessions, _api, agents = close_setup()
     report(orch, name="roblox.exe", pid=9)

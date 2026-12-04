@@ -289,10 +289,12 @@ class EntityFactory:
         return self._entity("update", object_id, spec)
 
     def select(self, object_id: str, name: str, key: str, options: list[str], *,
-               icon: Optional[str] = None, config: bool = True) -> Entity:
+               icon: Optional[str] = None, config: bool = True, enabled: bool = True) -> Entity:
         """A choice among ``options``; the chosen one is sent as the command's value."""
         spec = {"platform": "select", "name": name, "value": key, "options": list(options), "icon": icon,
                 "category": "config" if config else None, "command": object_id}
+        if not enabled:
+            spec["enabled"] = False
         return self._entity("select", object_id, spec)
 
     def camera(self, object_id: str, name: str, *, icon: Optional[str] = None) -> Entity:
@@ -370,6 +372,10 @@ class EntityFactory:
         workplace = self.cfg.workplace_mode
         e.append(s("mode", "Mode", "mode", device_class="enum", options=list(MODE_OPTIONS),
                    icon="mdi:briefcase-account" if workplace else "mdi:human-male-child", diagnostic=True))
+        # switching it changes mode: in config.yaml (admin token); disabled in Home Assistant until enabled,
+        # since workplace mode switches all parental control off
+        e.append(self.select("pclink_mode", "PC Link mode", "mode", list(MODE_OPTIONS),
+                             icon="mdi:briefcase-account" if workplace else "mdi:human-male-child", enabled=False))
         if workplace:
             # what counts as work and when activity is recorded; changing them needs the admin token
             e.append(s("work_definition", "Work programs and websites", "workplace_work_count", icon="mdi:briefcase-check",

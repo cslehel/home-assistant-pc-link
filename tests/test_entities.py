@@ -107,7 +107,7 @@ def test_new_user_entities_follow_policy():
 
 # -- catalog for the native integration (GET /api/entities) ----------------------------------------
 
-CATALOG_PLATFORMS = {"sensor", "binary_sensor", "switch", "number", "button", "text", "camera", "update"}
+CATALOG_PLATFORMS = {"sensor", "binary_sensor", "switch", "number", "button", "text", "camera", "update", "select"}
 
 
 def test_pc_catalog_entries_are_transport_neutral():
@@ -131,6 +131,9 @@ def test_pc_catalog_entries_are_transport_neutral():
     assert switch["platform"] == "switch" and switch["command"] == "time_limits_enabled" and switch["category"] == "config"
     button = next(e for e in entries if e["key"] == "reboot")
     assert button["platform"] == "button" and button["device_class"] == "restart" and "value" not in button
+    mode = next(e for e in entries if e["key"] == "pclink_mode")   # off until enabled: it can end parental control
+    assert (mode["platform"], mode["value"], mode["command"], mode["options"], mode["enabled"], mode["category"]) == (
+        "select", "mode", "pclink_mode", ["parental", "workplace"], False, "config")
 
 
 def test_user_catalog_entries_carry_user_and_commands():

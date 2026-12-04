@@ -169,6 +169,7 @@ Home Assistant gets, per recorded employee:
 
 Next to them are the administrator's controls that are not parental: volume,
 display, log off, lock, message. The PC gets a *Mode* sensor (diagnostic), the
+*PC Link mode* select (see [Switching modes](#switching-modes)), the
 work-settings entities described above, and the `mode_changed` and
 `workplace_changed` device triggers.
 
@@ -190,6 +191,19 @@ screenshot request too, whatever sends it.
 Change `mode:` and save. The service applies it without a restart: the agents
 restart with the new settings, Home Assistant gets the new entities, and the
 *My activity* server starts or stops.
+
+Or switch it from Home Assistant: the PC's **PC Link mode** select
+(*parental* / *workplace*). It is a configuration entity, disabled until you
+enable it (*Settings > Devices & services > PC Link >* the PC *> Entities*),
+because workplace mode switches all parental control off. Choosing a mode needs
+the admin token (`api.admin_token`; without one, `api.token`), also when
+`api.allow_config_edit` is off. The service changes only the `mode:` line of
+`config.yaml` (its comment and everything else stay as they were) and applies
+the file as after an edit by hand, so the file always says which mode is in
+force. If that line cannot be changed safely (`mode:` written twice, for
+example), nothing is written and the answer says to change it by hand. The
+same through the API: `{"action": "set_mode", "mode": "workplace"}`. The event
+log records `mode_set`, then `mode` with the `mode_changed` trigger.
 
 On the switch to workplace mode, the accounts of `time_limits:` whose login is
 blocked get it back, with the logon hours an administrator had given them

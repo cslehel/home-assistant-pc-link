@@ -600,6 +600,51 @@ class ScreenshotsConfig:
 
 
 MODES = ("parental", "workplace")
+_MODE_LINE = re.compile(r"^mode[ \t]*:[ \t]*[^\s#]*", re.MULTILINE)   # the top-level key and its value
+
+
+def text_with_mode(text: str, mode: str) -> str:
+    """config.yaml's ``text`` with the top-level ``mode:`` set to ``mode``; everything else, the
+    comments included, stays as it was.  Without a ``mode:`` line one is put before the first
+    setting.  The result is read back: when anything but the mode would come out different (a
+    second ``mode:`` key, a layout this cannot change safely), ConfigError says so."""
+    mode = str(mode or "").strip().lower()
+    if mode not in MODES:
+        raise ConfigError(f"mode must be {' or '.join(MODES)} (got {mode!r})")
+    try:
+        before = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"config.yaml is not valid YAML: {exc}") from exc
+    if not isinstance(before, dict):
+        raise ConfigError("config.yaml: the top level must be a mapping")
+    line = f"mode: {mode}"
+    found = _MODE_LINE.search(text)
+    if found:
+        after_text = text[:found.start()] + line + text[found.end():]
+    else:
+        lines = text.splitlines(keepends=True)
+        at = 0
+        for i, raw in enumerate(lines):
+            stripped = raw.strip()
+            if stripped and not stripped.startswith(("#", "%", "---")):
+                at = i
+                break
+            at = i + 1
+        newline = "\r\n" if "\r\n" in text else "\n"
+        if at and not lines[at - 1].endswith(("\n", "\r")):
+            lines[at - 1] += newline   # the last line had no line end
+        lines.insert(at, line + newline)
+        after_text = "".join(lines)
+    try:
+        after = yaml.safe_load(after_text) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"mode: could not be changed in config.yaml ({exc}); change it there by hand") from exc
+    expected = dict(before, mode=mode)
+    if not isinstance(after, dict) or after != expected:
+        raise ConfigError("mode: could not be changed safely in config.yaml (is it there twice?); change it there by hand")
+    return after_text
+
+
 DEFAULT_WORKPLACE_NOTICE = (
     "Work activity on this PC is recorded: time in work and other programs and websites, and idle time. "
     "No screenshots, window titles or page addresses. Open \"My activity\" from this icon to see your data.")

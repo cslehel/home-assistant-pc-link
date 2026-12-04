@@ -486,8 +486,8 @@ def redact(params: Any) -> Any:
     return {k: ("***" if any(s in k.lower() for s in SECRET_KEYS) and v else v) for k, v in params.items()}
 
 
-def brief(result: Any, keys: tuple = ("ok", "error", "id", "name", "pid", "focused", "ended", "exit_code",
-                                       "meaning", "title", "note")) -> str:
+def brief(result: Any, keys: tuple = ("ok", "error", "id", "name", "pid", "focused", "why_not_focused", "ended",
+                                       "exit_code", "meaning", "title", "note")) -> str:
     if not isinstance(result, dict):
         return str(result)[:300]
     return ", ".join(f"{k}={result[k]!r}" for k in keys if k in result and result[k] not in (None, ""))[:600]
@@ -1168,6 +1168,59 @@ def focus_window(hwnd: int) -> bool:
     w.SetForegroundWindow(hwnd)
     time.sleep(0.1)
     return foreground_window() == hwnd
+
+
+def process_elevated(pid: int) -> Optional[bool]:
+    """Does ``pid`` run above this program (as administrator, or as SYSTEM)?  None when it cannot be told."""
+    if not pid:
+        return None
+    process = w.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not process:
+        return None
+    try:
+        h = H()
+        if not w.OpenProcessToken(process, 0x0008, ctypes.byref(h)):   # TOKEN_QUERY
+            # the token of a process at a higher integrity level cannot be opened: that is the answer
+            return True if ctypes.get_last_error() == 5 else None
+        try:
+            elevated, ret = wintypes.DWORD(), wintypes.DWORD()
+            if not w.GetTokenInformation(h, 20, ctypes.byref(elevated), 4, ctypes.byref(ret)):   # TokenElevation
+                return None
+            return bool(elevated.value)
+        finally:
+            w.CloseHandle(h)
+    finally:
+        w.CloseHandle(process)
+
+
+def front_blocker() -> Optional[str]:
+    """Why the front and the input are out of reach, when the window in front is the reason."""
+    info = window_info(foreground_window())
+    if info.get("pid") and process_elevated(info["pid"]):
+        return (f"the window in front ({info.get('exe') or '?'}, {info.get('title') or 'no title'}) runs as "
+                "administrator: Windows drops the input of a program that does not and leaves it in front (UIPI); "
+                "a person has to click another window")
+    return None
+
+
+def focus_result(hwnd: int) -> dict:
+    """``{"focused": bool}`` and, when it failed, why (as far as it can be told)."""
+    ok = focus_window(hwnd)
+    return {"focused": ok} if ok else {"focused": False, "why_not_focused": front_blocker()}
+
+
+def input_landed(before: Optional[int], timeout: float = 0.25) -> bool:
+    """Has Windows taken input since ``before`` (the last input tick)?  Input it drops (a window in front
+    that runs as administrator, a locked screen) leaves the idle timer as it was."""
+    if before is None:
+        return True
+    end = time.monotonic() + timeout
+    while True:
+        if last_input_tick() != before:
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.02)
 
 
 def screen_rect() -> tuple:
@@ -1932,6 +1985,8 @@ class Simulator:
         self._me_key: Optional[str] = None
         self._input_tick: Optional[int] = None
         self._human_count = 0
+        self._human_span: Optional[tuple] = None   # (first, last) wall time of the input not reported yet
+        self._human_lock = threading.Lock()
         self._human_reported = -1e9
 
     # -- life cycle --------------------------------------------------------------------------
@@ -2108,20 +2163,51 @@ class Simulator:
 
     def _check_human_input(self) -> None:
         """Input the simulator did not make means somebody is using the PC: tests of presence, counting
-        and the program in front are off then.  Reported at once, then at most every 20 seconds."""
+        and the program in front are off then.  Reported at once, then at most every 20 seconds, with when the
+        first and the last of that input was (an earlier spell is never handed on to a later report)."""
         tick = last_input_tick()
-        if tick is None or tick == self._input_tick:
-            return
-        previous, self._input_tick = self._input_tick, tick
-        if previous is None or input_was_ours(tick):
-            return
-        self._human_count += 1
-        now = time.monotonic()
-        if now - self._human_reported >= 20:
+        if tick is not None and tick != self._input_tick:
+            previous, self._input_tick = self._input_tick, tick
+            if previous is not None and not input_was_ours(tick):
+                # when Windows saw it, not when it was noticed here
+                at = time.time() - ((w.GetTickCount() - tick) & 0xFFFFFFFF) / 1000.0
+                with self._human_lock:
+                    self._human_count += 1
+                    self._human_span = (self._human_span[0] if self._human_span else at, at)
+        self._report_human_input()
+
+    def _report_human_input(self, now_anyway: bool = False) -> None:
+        """The input not reported yet, once 20 seconds have passed since the last report (or now: a scenario ends)."""
+        with self._human_lock:
+            now = time.monotonic()
+            if not self._human_count or not (now_anyway or now - self._human_reported >= 20):
+                return
             self._human_reported = now
-            self.events.add("human_input", count=self._human_count, foreground=window_info(foreground_window()).get("exe"),
-                            note="input the simulator did not make: someone uses this PC (or PC Link woke the display)")
-            self._human_count = 0
+            first, last = self._human_span
+            count, self._human_count, self._human_span = self._human_count, 0, None
+        self.events.add("human_input", count=count, first=fmt_time(first), last=fmt_time(last),
+                        first_t=round(first, 3), last_t=round(last, 3),
+                        foreground=window_info(foreground_window()).get("exe"),
+                        note="input the simulator did not make: someone uses this PC (or PC Link pressed a key "
+                             "or woke the display)")
+
+    def _humans_besides_pclink(self, seq0: int, run: "ScenarioRun") -> list:
+        """The ``human_input`` since ``seq0``, less input at the moment PC Link closed something started here:
+        the agent closes a tab with Ctrl+W, which is input as far as Windows can tell."""
+        acts = [e for e in self.events.query(seq0, {"kind": ["window_closed", "title_changed", "process_exit"]})
+                if (e["kind"] == "window_closed" and not e.get("by_simulator"))
+                or (e["kind"] == "title_changed" and e.get("page_changed"))
+                or (e["kind"] == "process_exit" and e.get("killed_by_pclink"))]
+        humans = []
+        for e in self.events.query(seq0, {"kind": "human_input"}):
+            first, last = e.get("first_t", e["t"]), e.get("last_t", e["t"])
+            near = next((a for a in acts if a["t"] - 3.0 <= first and last <= a["t"] + 1.0), None)
+            if near is None:
+                humans.append(e)
+            else:
+                run.note(f"input at {str(e.get('first') or e['at'])[11:19]}, as PC Link closed {near.get('name')!r}: "
+                         "taken for PC Link's own keystroke (Ctrl+W), not for a person")
+        return humans
 
     def _check_dialogs(self) -> None:
         now = time.time()
@@ -2164,15 +2250,21 @@ class Simulator:
             if cfg:
                 ok = self._nudge(cfg.get("style", "mouse"))
                 if ok != self.input_ok:
-                    self.events.add("input", ok=ok, note=None if ok else
-                                    "Windows refused the input (locked screen, UAC prompt or another desktop)")
+                    self.events.add("input", ok=ok, note=None if ok else self._input_refused())
                 self.input_ok = ok
                 wait = cfg["every"]
             self._jiggle_wake.wait(wait)
             self._jiggle_wake.clear()
 
     def _nudge(self, style: str = "mouse") -> bool:
-        return press_combo([VK_F15]) if style == "key" else mouse_nudge()
+        """Input now; True only when Windows took it (SendInput says yes to input it then drops)."""
+        before = last_input_tick()
+        sent = press_combo([VK_F15]) if style == "key" else mouse_nudge()
+        return sent and input_landed(before)
+
+    @staticmethod
+    def _input_refused() -> str:
+        return front_blocker() or "Windows refused the input (locked screen, UAC prompt or another desktop)"
 
     def _key_loop(self) -> None:
         while not self.stop_event.wait(0.2):
@@ -2442,7 +2534,8 @@ class Simulator:
                 self.jiggle = jiggle_before
                 self._jiggle_wake.set()
                 self._release_all_keys()
-                humans = self.events.query(seq_start, {"kind": "human_input"})
+                self._report_human_input(now_anyway=True)
+                humans = self._humans_besides_pclink(seq_start, run)
                 if humans:
                     run.data["human_input"] = [{"at": e["at"], "count": e.get("count"), "in": e.get("foreground")}
                                                for e in humans]
@@ -2554,13 +2647,14 @@ class Simulator:
             self.jiggle = None
         else:
             raise UsageError("mode is active or off")
-        return {"activity": self.jiggle or "off", "input_ok": self.input_ok}
+        return {"activity": self.jiggle or "off", "input_ok": self.input_ok,
+                "input_note": None if self.input_ok in (True, None) else self._input_refused()}
 
     @action("input")
     def act_input(self, p: dict) -> dict:
         """One moment of input now: kind=mouse|key."""
         ok = self._nudge("key" if _str(p, "kind", "mouse") == "key" else "mouse")
-        return {"ok": ok, "error": None if ok else "Windows refused the input (locked screen or UAC prompt?)"}
+        return {"ok": ok, "error": None if ok else self._input_refused()}
 
     @action("keys")
     def act_keys(self, p: dict) -> dict:
@@ -2663,7 +2757,7 @@ class Simulator:
             result.update(window=False, note="no window yet (antivirus scanning the copy?); watch the events")
             return result
         if _bool(p, "focus", not background):
-            result["focused"] = focus_window(t.hwnd)
+            result.update(focus_result(t.hwnd))
         return result
 
     @action("launch")
@@ -2696,7 +2790,7 @@ class Simulator:
             t.name = process_name(pid) or t.name
         result = {"id": tid, "name": t.name, "pid": t.pid, "hwnd": hwnd, "title": t.title}
         if hwnd and _bool(p, "focus", True):
-            result["focused"] = focus_window(hwnd)
+            result.update(focus_result(hwnd))
         if not hwnd:
             result["note"] = "no new window seen"
         return result
@@ -2733,7 +2827,7 @@ class Simulator:
         t.title = window_title(hwnd)
         result = {"id": tid, "browser": kind, "name": exe_name, "pid": pid, "hwnd": hwnd, "title": t.title, "url": url}
         if _bool(p, "focus", True):
-            result["focused"] = focus_window(hwnd)
+            result.update(focus_result(hwnd))
         return result
 
     @action("focus")
@@ -2750,8 +2844,7 @@ class Simulator:
             raise UsageError("id, hwnd or title is required")
         if not hwnd:
             raise UsageError("no such window")
-        ok = focus_window(hwnd)
-        return {"focused": ok, "foreground": window_info(foreground_window())}
+        return dict(focus_result(hwnd), foreground=window_info(foreground_window()))
 
     @action("set_title")
     def act_set_title(self, p: dict) -> dict:
@@ -3041,8 +3134,14 @@ def _check_close_logged(sim: Simulator, run: ScenarioRun, t0: float, user: Optio
     run.data["pclink_events"] = evs[:40]
 
 
-def _user_feedback(sim: Simulator, run: ScenarioRun, seq0: int, required: bool) -> list:
+def _user_feedback(sim: Simulator, run: ScenarioRun, seq0: int, required: bool, wait: float = 6.0) -> list:
+    """What the user was shown since ``seq0``.  PC Link's message may come a moment after the close, and
+    notifications are read once a second: when one is required, it gets ``wait`` seconds more."""
+    end = time.monotonic() + (wait if required else 0.0)
     seen = sim.events.query(seq0, {"kind": ["notification", "dialog"]})
+    while required and not seen and time.monotonic() < end:
+        run.sleep(0.5)
+        seen = sim.events.query(seq0, {"kind": ["notification", "dialog"]})
     told = [{"kind": e["kind"], "at": e["at"], "title": e.get("title"), "text": e.get("text"),
              "from": e.get("app") or e.get("process")} for e in seen]
     run.data["user_was_shown"] = told

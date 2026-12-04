@@ -231,6 +231,12 @@ call scenario measure seconds=300 input=none wait=true expect={"work_details.idl
 
 - The simulator cannot unlock the screen or log back in: after `lock`, a lock
   by PC Link, or a log off, a person has to.
+- A window in front that runs as administrator (some vendor tools do, for
+  example a laptop's on-screen display, even with no window to see) keeps
+  the front: Windows drops the simulator's input to it and does not let it
+  bring another window forward. `input` and `activity` then say
+  `ok: false` / `input_ok: false` and the reason, and focus results say
+  `why_not_focused`. A person has to click another window once.
 - Notifications are read from Windows' notification database
   (`%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db`); with
   *Do not disturb* on, Windows may not show them but still records them.

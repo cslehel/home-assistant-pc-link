@@ -4,6 +4,51 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [0.6.6] - 2026-12-04
+
+### Install
+
+- **Standalone Windows version:** update from the *PC Link update* entity in
+  Home Assistant, or download `PCLink-0.6.6-windows-x64.zip` below,
+  right-click it, choose **Properties**, tick **Unblock**, extract it and run
+  **install.cmd**. Details:
+  [installation guide](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/INSTALL.md).
+- **Home Assistant:** the integration did not change; updating it is optional.
+  The new *PC Link mode* select comes from the PC: enable it under the PC's
+  entities to use it.
+
+### Added
+
+- **Switch between parental and workplace mode from Home Assistant**: the PC's
+  new *PC Link mode* select, and the API command
+  `{"action": "set_mode", "mode": "workplace"}`. The select is disabled until
+  you enable it, and choosing a mode needs the admin token (`api.admin_token`;
+  without one, `api.token`), because workplace mode switches all parental
+  control off. The PC changes only the `mode:` line of its `config.yaml`, so
+  the file always says which mode is in force, and applies it as after an edit
+  by hand. See
+  [Switching modes](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/WORKPLACE.md#switching-modes).
+
+### Fixed
+
+- **A blocked site's tab was closed, then the whole browser was ended and the
+  seat locked**, all within a fraction of a second (found with the user
+  simulator on a real PC). Each answer of PC Link's agent wakes the service at
+  once, and those extra rounds asked the agent to close the window again on its
+  report from before the close. The window was already gone, so the agent
+  answered "nothing closed", which counted as a failure: tab, then browser,
+  then lock. A close is now asked again only after the agent has had time to
+  report the window gone. A window that really stays is still escalated as
+  before.
+
+### Changed
+
+- **User simulator** (`tools/usersim`, for testing): input that Windows drops
+  (a window in front that runs as administrator) is reported as such, with the
+  reason, instead of as sent; PC Link's own Ctrl+W no longer reads as somebody
+  using the PC; and a scenario waits a few seconds for PC Link's message after
+  a close.
+
 ## [0.6.5] - 2026-12-04
 
 ### Install

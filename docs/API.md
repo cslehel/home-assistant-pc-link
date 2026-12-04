@@ -37,7 +37,7 @@ Send the token as `Authorization: Bearer <token>`, `X-Token: <token>` or
 |---|---|---|
 | reads (`GET`) | no token needed, unless `api.read_token` is set or the PC is in workplace mode | `token` or `read_token` |
 | commands (`POST /api/command`), screenshots | `token` | `token` |
-| admin: the configuration, `POST /api/reload`, custom commands, installing a PC Link update, `launch` with a `command`, the user simulator relay (switching it on, and every request through it) | `admin_token`; without one configured: `token` | the same |
+| admin: the configuration, `POST /api/reload`, switching the mode, the work settings, custom commands, installing a PC Link update, `launch` with a `command`, the user simulator relay (switching it on, and every request through it) | `admin_token`; without one configured: `token` | the same |
 
 Without `api.token` the API is read-only. Binding to a non-loopback address
 without a token is rejected at config validation. Grants still go through the
@@ -391,6 +391,15 @@ With `mode: workplace` (see [WORKPLACE.md](WORKPLACE.md)):
   `{"ok": true, "changed": [...], "workplace": {...}}`. The entity commands
   `workplace_hours`, `workplace_add_work`, `workplace_remove_work` and
   `workplace_reset` do the same and are admin level too.
+- `{"action": "set_mode", "mode": "parental" | "workplace"}` switches the mode
+  (**admin** level; `api.allow_config_edit` is not needed). The service
+  changes the `mode:` line of `config.yaml` and reloads it, as after an edit by
+  hand. The answer is the reload's, with `mode` and `changed`
+  (`{"ok": true, "mode": "workplace", "changed": false}` when it was in force
+  already), or `{"ok": false, "error": ...}` when the line cannot be changed
+  safely: then nothing was written. The PC's select `pclink_mode`
+  (`{"action": "set", "entity": "pclink_mode", "value": "workplace"}`) does
+  the same.
 
 A second, separate server of the service serves the employees' **My
 activity** page. It runs only in workplace mode with `workplace.my_data`, is

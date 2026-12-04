@@ -160,6 +160,23 @@ def test_event_log_persists_and_waits(tmp_path):
     third.close()
 
 
+def test_input_as_pclink_closes_a_window_is_not_taken_for_a_person(tmp_path):
+    """ALIEN-17-R4: PC Link's Ctrl+W on a blocked site was reported as somebody using the PC."""
+    log = usersim.EventLog(str(tmp_path / "events.jsonl"))
+    seq0, now = log.seq, time.time()
+    log.add("human_input", count=1, first_t=now - 0.2, last_t=now - 0.1)   # the agent's Ctrl+W
+    log.add("window_closed", id="b1", name="chrome.exe", by_simulator=False)
+    log.add("human_input", count=3, first_t=now - 60, last_t=now - 50)     # somebody, a minute before
+    log.add("window_closed", id="f2", name="probe.exe", by_simulator=True)  # the simulator's own close
+    notes = []
+    run = type("Run", (), {"note": staticmethod(notes.append)})()
+    holder = type("Sim", (), {"events": log})()
+    humans = usersim.Simulator._humans_besides_pclink(holder, seq0, run)
+    assert [e["count"] for e in humans] == [3]
+    assert len(notes) == 1 and "chrome.exe" in notes[0] and "Ctrl+W" in notes[0]
+    log.close()
+
+
 def test_event_log_rotates(tmp_path):
     path = str(tmp_path / "events.jsonl")
     log = usersim.EventLog(path, max_bytes=2000)
