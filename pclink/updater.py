@@ -580,6 +580,9 @@ class SelfUpdate:
                                 fh.write(chunk)
                                 if total > 0:
                                     self._percentage = min(100, size * 100 // total)
+                            if total > 0 and size < total:
+                                # a connection closed before the end: read1 says so with no data, not with an error
+                                raise http.client.IncompleteRead(b"", total - size)
                     if not restart:
                         break
                     if attempt >= DOWNLOAD_ATTEMPTS:

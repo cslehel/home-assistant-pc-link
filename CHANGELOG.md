@@ -4,6 +4,25 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [0.6.3] - 2026-12-04
+
+### Install
+
+- **Standalone Windows version:** download `PCLink-0.6.3-windows-x64.zip`
+  below, right-click it, choose **Properties**, tick **Unblock**, extract it
+  and run **install.cmd**, or update from the *PC Link update* entity in Home
+  Assistant. Details:
+  [installation guide](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/INSTALL.md).
+- **Home Assistant:** the integration did not change; updating it is optional.
+
+### Fixed
+
+- **An update download that the server ends early is resumed too.** A
+  connection closed cleanly before the end of the file ended the update with
+  "does not match the checksum" in 0.6.1 and 0.6.2; it is now noticed (fewer
+  bytes than GitHub announced) and tried again from where it stopped, like a
+  stalled one.
+
 ## [0.6.2] - 2026-12-04
 
 ### Install

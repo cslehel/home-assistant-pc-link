@@ -380,3 +380,16 @@ def test_worth_retrying_and_range_start():
     assert up.range_start("bytes 0-9/*") == 0
     for bad in (None, "", "bytes */5000", "items 1-2/3", "bytes x-9/10"):
         assert up.range_start(bad) is None
+
+
+def test_a_connection_closed_before_the_end_is_resumed(tmp_path, monkeypatch):
+    # http.client's read1 answers a connection closed early with no data, not with an error
+    data = os.urandom(60 * 1024)
+    cut = 25 * 1024
+    asked = _serve(monkeypatch, [
+        lambda rng: _Flaky(data[:cut]),                                            # then simply the end
+        lambda rng: _Flaky(data[cut:], status=206, content_range=f"bytes {cut}-{len(data) - 1}/{len(data)}"),
+    ])
+    upd, _ = make()
+    upd._download(_asset(data), str(tmp_path / "d.zip"))
+    assert (tmp_path / "d.zip").read_bytes() == data and asked == [None, f"bytes={cut}-"]
