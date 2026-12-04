@@ -4,6 +4,56 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [0.6.0] - 2026-12-04
+
+### Install
+
+- **Standalone Windows version:** download `PCLink-0.6.0-windows-x64.zip`
+  below, right-click it, choose **Properties**, tick **Unblock**, extract it
+  and run **install.cmd**. An installed copy is upgraded in place and keeps
+  its configuration; a PC with 0.4.x or 0.5.0 updates itself (the *PC Link
+  update* entity in Home Assistant). Details:
+  [installation guide](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/INSTALL.md).
+- **Home Assistant:** update PC Link in the Marketplace or HACS, then restart
+  Home Assistant. The `pclink.set_workplace` action needs the new
+  integration; the new entities come from the PC.
+
+### Added
+
+- **Workplace mode** (`mode: workplace`): activity statistics of employees
+  instead of parental control. Per employee and day, the time at the work
+  programs, websites and site categories declared in the new `workplace:`
+  section, at other ones, and idle, away and locked time. Optionally only
+  within `work_hours`, and never for `exclude_users`. Nothing is limited, no
+  screenshots are taken, and window titles, page addresses and media titles
+  are dropped by the agent before they leave the employee's session (and again
+  by the service). The tray icon always shows that activity is recorded, with
+  a notice once a day. **My activity** in its menu opens the employee's own
+  figures, served on `127.0.0.1` only (`workplace.my_data_port`) behind a
+  link that only that employee's agent gets. New entities *work time today* and
+  *non-work time today*, a *Mode* sensor and the `mode_changed` device trigger.
+  The local API needs a token for every read in this mode. Switching to it
+  gives the accounts that were blocked in parental mode their logins back.
+  What counts as work and the work hours can be changed from Home Assistant
+  (admin level): the action `pclink.set_workplace` and the PC's entities *Work
+  hours*, *Add / Remove work program or website*, *Reset work settings* and
+  *Work programs and websites*. The changes are stored on the PC over
+  config.yaml, logged, and raise the `workplace_changed` trigger. The tray
+  tells employees when their hours change. `work_hours` may also be one line,
+  such as `"mon-fri 08:00-17:00; sat off"`. See
+  [Workplace mode](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/WORKPLACE.md).
+- **User simulator** (`tools/usersim`, for testing): a portable
+  `pclink-usersim.exe` that runs in a test account's session and does what a
+  person would there - programs of any name, websites, input or none, sound,
+  locking, tampering with the agent - while it records what that person
+  experiences: programs and tabs closed, notifications, message boxes, lock and
+  log off. Scenarios compare that with PC Link's API in parental and in
+  workplace mode. The PC's new **User simulator relay** switch (disabled until
+  enabled in Home Assistant; switching it on needs the admin token; off again
+  after 8 hours) lets it be driven through PC Link's API, over its HTTPS and
+  with its admin token: `/api/usersim/<user>/...`, also the command
+  `usersim_relay`. Relayed requests are written to the event log.
+
 ## [0.5.0] - 2026-11-27
 
 ### Install
