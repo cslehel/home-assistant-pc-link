@@ -565,7 +565,7 @@ def test_a_child_who_is_an_administrator_is_shown_in_home_assistant():
     assert asked == [["kevin"]]   # the managed accounts only, not the parent ("dad", unlimited)
     assert api.pc["admin_account"] is True and api.pc["admin_account_details"]["accounts"] == ["kevin"]
     assert api.pc["admin_account_details"]["checked"]
-    assert user_state(api)["administrator"] is True and user_state(api, "dad")["administrator"] is False
+    assert user_state(api)["administrator"] is True and user_state(api, "dad")["administrator"] is None   # not checked
     assert [e["kind"] for e in orch.store.recent_events(10, kind="admin_account")] == ["admin_account"]
     sensor = next(e for e in orch.api_entities()["entities"] if e["key"] == "admin_account")
     assert (sensor["platform"], sensor["device_class"], sensor["attributes"]) == (

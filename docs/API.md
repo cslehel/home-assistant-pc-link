@@ -457,4 +457,5 @@ has `usersim_relay` (on / off) and `usersim_relay_details.until`.
 The PC payload's `admin_account` is true when an account PC Link manages (in
 workplace mode: records) is in the local Administrators group;
 `admin_account_details` holds `accounts` and `checked` (the check runs every 10
-minutes). Each user payload says the same in `administrator`.
+minutes). Each user payload says the same in `administrator` (`null` for an
+account that is not checked: a parent, an excluded employee).

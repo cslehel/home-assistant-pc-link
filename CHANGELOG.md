@@ -4,6 +4,14 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [Unreleased]
+
+### Fixed
+
+- The user state's `administrator` (0.6.7) is `null` for an account PC Link
+  does not check, such as a parent, instead of `false`, which read as "not an
+  administrator".
+
 ## [0.6.7] - 2026-12-04
 
 ### Install

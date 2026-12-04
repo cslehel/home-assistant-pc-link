@@ -339,6 +339,7 @@ class Orchestrator:
         # monitored accounts in the Administrators group: they can stop PC Link (see _check_admins)
         self.admin_probe: Callable[[list[str]], list[str]] = lambda names: []   # build_orchestrator: Windows' group
         self._admin_accounts: list[str] = []
+        self._admin_monitored: set[str] = set()       # the accounts the last check looked at
         self._admin_checked: Optional[float] = None   # wall time of the last check
         self._admin_check_due = NEVER                 # monotonic time of the last check
         self._wp_cache: Optional[tuple[Any, Any, WorkplaceConfig]] = None   # (config's section, stored, merged)
@@ -901,6 +902,7 @@ class Orchestrator:
         self._admin_check_due = mono
         names = self._monitored_accounts()
         found = sorted({str(n).lower() for n in self.admin_probe(names)}) if names else []
+        self._admin_monitored = {n.lower() for n in names}
         self._admin_checked = self.clock().timestamp()
         if found == self._admin_accounts:
             return
@@ -2189,7 +2191,8 @@ class Orchestrator:
             "screenshot": view.screenshot,
             # a sign that the user worked around PC Link (see _flag_tamper); stays until a parent clears it
             "tamper": view.tamper is not None,
-            "administrator": user in self._admin_accounts,
+            # None for an account not checked (a parent, an excluded one): not "is no administrator"
+            "administrator": (user in self._admin_accounts) if user in self._admin_monitored else None,
             "tamper_reason": view.tamper["reason"] if view.tamper else None,
             "tamper_at": _iso(view.tamper.get("ts"), now.tzinfo) if view.tamper else None,
             "tamper_details": {"reason": view.tamper["reason"], "at": _iso(view.tamper.get("ts"), now.tzinfo),
