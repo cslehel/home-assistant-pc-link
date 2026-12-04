@@ -86,7 +86,10 @@ async def _async_setup_rollup(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if configured_pcs(hass) < MIN_PCS:   # a PC was removed while Home Assistant was not running
         hass.async_create_task(hass.config_entries.async_remove(entry.entry_id))
         return True
-    adopt_rollup_registrations(hass, entry)
+    try:
+        adopt_rollup_registrations(hass, entry)
+    except Exception:  # noqa: BLE001 - the roll-up works without what an older version left behind
+        _LOGGER.exception("Could not move the roll-up of all PCs of an older version to its own entry")
     get_hub(hass).owner_entry_id = entry.entry_id
     await hass.config_entries.async_forward_entry_setups(entry, ROLLUP_PLATFORMS)
     return True

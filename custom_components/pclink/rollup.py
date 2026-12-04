@@ -12,6 +12,7 @@ device only.  Up to 0.6.3 they belonged to the entry of one of the PCs, and
 """
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -35,7 +36,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import PclinkApiError, PclinkAuthError
 from .const import (CATALOG_REMOVE_GRACE_SECONDS, DOMAIN, MANUFACTURER, ROLLUP_DEVICE_ID, ROLLUP_UNIQUE_PREFIX,
-                    is_rollup_entry)
+                    device_entry_ids, is_rollup_entry)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -374,29 +375,72 @@ def rollup_entry(hass: HomeAssistant) -> Optional[ConfigEntry]:
 
 
 @callback
+def move_device(devices: dr.DeviceRegistry, device: Any, to_entry_id: str) -> None:
+    """Make ``to_entry_id`` the device's only config entry, on every Home Assistant version.
+
+    From 2026 a device belongs to one entry (``config_entry_id``) and is moved; adding or
+    removing an entry on its own does nothing or deletes the device there.  Before, a device
+    listed several entries: the new one is added first, then the others are taken off one
+    call at a time (both in one call left Home Assistant 2025-2026.2 with a half-updated
+    device), so that it is never left without an entry."""
+    owners = [owner for owner in device_entry_ids(device) if owner != to_entry_id]
+    if not owners:
+        return
+    if getattr(device, "config_entry_id", None):
+        if "new_config_entry_id" in inspect.signature(devices.async_update_device).parameters:
+            devices.async_update_device(device.id, new_config_entry_id=to_entry_id)
+        else:
+            devices.async_update_device(device.id, add_config_entry_id=to_entry_id, remove_config_entry_id=owners[0])
+        return
+    devices.async_update_device(device.id, add_config_entry_id=to_entry_id)
+    for owner in owners:
+        devices.async_update_device(device.id, remove_config_entry_id=owner)
+
+
+@callback
 def adopt_rollup_registrations(hass: HomeAssistant, entry: ConfigEntry) -> int:
     """Move the roll-up's entities and device to its own entry.
 
-    Before 0.6.4 they belonged to the entry of one of the PCs - whichever was set up first,
-    so after a few restarts the device was listed under several PCs.  Returns how many
-    entities were moved; their entity ids and history stay."""
+    Up to 0.6.3 they belonged to the entry of one of the PCs - whichever was set up first.
+    Up to Home Assistant 2025 that made one device shared by several PC entries; from 2026,
+    where a device belongs to a single entry, one device per PC entry.  One device stays (the
+    one with the entities; an area set on another one is kept), the others go, and the one
+    that stays moves to this entry.  Returns how many entities were moved; their entity ids
+    and history stay."""
     registry = er.async_get(hass)
-    moved = 0
-    for reg_entry in list(registry.entities.values()):
-        if reg_entry.platform == DOMAIN and reg_entry.unique_id.startswith(ROLLUP_UNIQUE_PREFIX)                 and reg_entry.config_entry_id != entry.entry_id:
-            registry.async_update_entity(reg_entry.entity_id, config_entry_id=entry.entry_id)
-            moved += 1
     devices = dr.async_get(hass)
+    found: dict[str, Any] = {}
     for other in hass.config_entries.async_entries(DOMAIN):
-        if other.entry_id == entry.entry_id:
-            continue
         for device in dr.async_entries_for_config_entry(devices, other.entry_id):
             if (DOMAIN, ROLLUP_DEVICE_ID) in device.identifiers:
-                # the new entry first: a device whose last entry is taken away is deleted
-                devices.async_update_device(device.id, add_config_entry_id=entry.entry_id)
-                devices.async_update_device(device.id, remove_config_entry_id=other.entry_id)
-    if moved:
-        _LOGGER.info("Moved %d entities of the roll-up of all PCs to its own entry", moved)
+                found[device.id] = device
+    keep = None
+    if found:
+        keep = next((d for d in found.values() if entry.entry_id in device_entry_ids(d)), None) or max(
+            found.values(), key=lambda d: len(er.async_entries_for_device(registry, d.id, include_disabled_entities=True)))
+    # The entities first: before 2026, taking an entry off a device removes that entry's entities on it.
+    moved = 0
+    for reg_entry in list(registry.entities.values()):
+        if reg_entry.platform != DOMAIN or not reg_entry.unique_id.startswith(ROLLUP_UNIQUE_PREFIX):
+            continue
+        changes: dict[str, Any] = {}
+        if reg_entry.config_entry_id != entry.entry_id:
+            changes["config_entry_id"] = entry.entry_id
+        if keep is not None and reg_entry.device_id != keep.id:
+            changes["device_id"] = keep.id
+        if changes:
+            registry.async_update_entity(reg_entry.entity_id, **changes)
+            moved += 1
+    if keep is not None:
+        for device in found.values():
+            if device.id == keep.id:
+                continue
+            if keep.area_id is None and device.area_id:
+                keep = devices.async_update_device(keep.id, area_id=device.area_id) or keep
+            devices.async_remove_device(device.id)
+        move_device(devices, keep, entry.entry_id)
+    if moved or len(found) > 1:
+        _LOGGER.info("Moved %d entities of the roll-up of all PCs to its own entry (%d device(s) found)", moved, len(found))
     return moved
 
 

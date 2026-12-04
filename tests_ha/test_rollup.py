@@ -189,8 +189,11 @@ async def test_rollup_stays_when_one_of_three_pcs_is_deleted(hass: HomeAssistant
 
 
 async def test_rollup_of_an_older_version_moves_to_its_own_entry(hass: HomeAssistant, fake_client, entry_data) -> None:
-    """Up to 0.6.3 the roll-up belonged to the entry of one PC - after a few restarts the device was
-    listed under every PC. Its entities move to the new entry, with their entity ids."""
+    """Up to 0.6.3 the roll-up belonged to the entry of one PC. Up to Home Assistant 2025 that left one
+    device listed under every PC; from 2026 (a device belongs to one entry) one device per PC. One
+    device stays, with the entities (their entity ids kept) and the area set on any of them."""
+    from homeassistant.helpers import area_registry as ar
+
     first = MockConfigEntry(domain=DOMAIN, unique_id="testpc", title="TestPC",
                             data={"host": "192.168.1.50", "port": 47392, "token": "secret"})
     second = MockConfigEntry(domain=DOMAIN, unique_id="den", title="Den",
@@ -198,24 +201,31 @@ async def test_rollup_of_an_older_version_moves_to_its_own_entry(hass: HomeAssis
     first.add_to_hass(hass)
     second.add_to_hass(hass)
     devices, entities = dr.async_get(hass), er.async_get(hass)
-    old = devices.async_get_or_create(config_entry_id=first.entry_id, identifiers={(DOMAIN, "all_pcs")},
-                                      name="PC Link (all PCs)")
-    devices.async_get_or_create(config_entry_id=second.entry_id, identifiers={(DOMAIN, "all_pcs")})
+    office = ar.async_get(hass).async_create("Office")
+    old_first = devices.async_get_or_create(config_entry_id=first.entry_id, identifiers={(DOMAIN, "all_pcs")},
+                                            name="PC Link (all PCs)")
+    devices.async_update_device(old_first.id, area_id=office.id)
+    old_second = devices.async_get_or_create(config_entry_id=second.entry_id, identifiers={(DOMAIN, "all_pcs")},
+                                             name="PC Link (all PCs)")   # the same device before 2026, its own from 2026
     legacy = entities.async_get_or_create("sensor", DOMAIN, f"{ROLLUP_UNIQUE_PREFIX}pcs_online", config_entry=second,
-                                          device_id=old.id, suggested_object_id="pc_link_all_pcs_pcs_online")
+                                          device_id=old_second.id, suggested_object_id="pc_link_all_pcs_pcs_online")
     with several_pcs(fake_client):
         for entry in (first, second):   # (newer Home Assistant sets up every entry with the first one)
             if entry.state is ConfigEntryState.NOT_LOADED:
                 assert await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
         rollup = the_rollup_entry(hass)
-        assert rollup is not None
+        assert rollup is not None and rollup.state is ConfigEntryState.LOADED
         moved = entities.async_get(legacy.entity_id)
         assert moved.config_entry_id == rollup.entry_id and moved.entity_id == "sensor.pc_link_all_pcs_pcs_online"
         assert hass.states.get("sensor.pc_link_all_pcs_pcs_online").state == "2"
-        assert [d.id for d in devices_of(hass, rollup)] == [old.id]   # the same device, now only under its entry
+        kept = devices_of(hass, rollup)
+        assert [d.id for d in kept] == [old_second.id] and kept[0].area_id == office.id   # one device, the area kept
+        assert moved.device_id == old_second.id
         for pc in (first, second):
             assert [d.name for d in devices_of(hass, pc)] == [pc.title]
+        assert sum(1 for e in hass.config_entries.async_entries(DOMAIN)
+                   for d in devices_of(hass, e) if (DOMAIN, "all_pcs") in d.identifiers) == 1
 
 
 async def test_a_disabled_rollup_entry_stays_disabled(hass: HomeAssistant, fake_client, entry_data) -> None:

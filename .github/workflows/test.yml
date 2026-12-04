@@ -39,8 +39,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The newest harness needs the newest Python: on an older one pip quietly picks the last
+          # harness that still supports it (3.13 stopped at Home Assistant 2026.2, before devices
+          # belonged to a single config entry - a change these tests then never saw).
           - name: newest Home Assistant
-            python-version: "3.13"
+            python-version: "3.14"
             harness: "pytest-homeassistant-custom-component"
           - name: oldest supported (2024.3)
             python-version: "3.11"

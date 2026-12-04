@@ -4,6 +4,28 @@ All notable changes to this project are listed here. Versions follow
 [semantic versioning](https://semver.org/). The release workflow publishes the
 section of the version being tagged as the release notes.
 
+## [0.6.5] - 2026-12-04
+
+### Install
+
+- **Home Assistant:** update PC Link (HACS custom repository, or replace
+  `custom_components/pclink`), then restart Home Assistant. On Home Assistant
+  2026 this repairs a *PC Link (all PCs)* entry that 0.6.4 could not set up.
+- **Standalone Windows version:** nothing changed on the PC; updating it is
+  optional (`PCLink-0.6.5-windows-x64.zip` below). Details:
+  [installation guide](https://github.com/cslehel/home-assistant-pc-link/blob/main/docs/INSTALL.md).
+
+### Fixed
+
+- **The "PC Link (all PCs)" entry failed to set up on Home Assistant 2026**
+  ("Error setting up entry"), and the all-PCs entities stayed unavailable. In
+  Home Assistant 2026 a device belongs to a single config entry, so the older
+  versions' all-PCs device had become one device per PC; moving the second one
+  into the new entry collided with the first. Now one device stays (the one
+  with the entities, keeping an area set on any of them), the others are
+  removed, and the entities move to it with their entity ids. A failure there
+  no longer stops the entry from setting up.
+
 ## [0.6.4] - 2026-12-04
 
 ### Install
