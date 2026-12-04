@@ -599,6 +599,40 @@ class ScreenshotsConfig:
     keep: int = 20
 
 
+MODES = ("parental", "workplace")
+DEFAULT_WORKPLACE_NOTICE = (
+    "Work activity on this PC is recorded: time in work and other programs and websites, and idle time. "
+    "No screenshots, window titles or page addresses. Open \"My activity\" from this icon to see your data.")
+MAX_NOTICE_LENGTH = 255   # what a tray balloon shows
+
+
+@dataclass
+class WorkplaceConfig:
+    """``mode: workplace``: statistics of employees' work time, no limits (see docs/WORKPLACE.md).
+
+    Time at the PC is split into *work* (the declared programs, websites and site
+    categories) and *other*, next to idle, away and locked time.  No screenshots,
+    window titles or page addresses are recorded, the tray icon always says that
+    activity is recorded, and every employee can open their own figures from it."""
+
+    work_apps: list[str] = field(default_factory=list)        # programs that are work (process names)
+    work_sites: list[str] = field(default_factory=list)       # websites that are work (and their subdomains)
+    work_categories: list[str] = field(default_factory=list)  # site categories (activity.site_categories) that are work
+    unknown_sites_are_work: bool = False   # a browser page whose address could not be read
+    work_hours: Any = None                 # {mon-fri: "08:00-17:00"}: nothing is recorded outside; empty: always
+    users: list[str] = field(default_factory=list)            # only these accounts are recorded (empty: everybody)
+    exclude_users: list[str] = field(default_factory=list)    # never recorded (administrators, service accounts)
+    my_data: bool = True                   # employees open their own figures from the tray ("My activity")
+    my_data_port: int = 47393              # the "My activity" page, on 127.0.0.1 only
+    notice: str = DEFAULT_WORKPLACE_NOTICE  # shown from the tray once a day
+    # derived from work_hours: weekday -> [(start minute, end minute)]; empty while work_hours is not set
+    work_windows: dict[int, list] = field(default_factory=dict)
+
+    @property
+    def has_work_hours(self) -> bool:
+        return self.work_hours is not None
+
+
 @dataclass
 class ApiConfig:
     """Optional local REST / WebSocket API and setup page (see docs/API.md)."""
@@ -718,7 +752,15 @@ class Config:
     fleet: FleetConfig = field(default_factory=FleetConfig)
     commands: list[CustomCommand] = field(default_factory=list)
     apps: list[AppLauncher] = field(default_factory=list)
+    mode: str = "parental"               # parental | workplace (docs/WORKPLACE.md)
+    workplace: WorkplaceConfig = field(default_factory=WorkplaceConfig)
+    # time_limits.users while the mode is workplace: kept (switching back needs them), never in force
+    parental_users: list[UserPolicy] = field(default_factory=list)
     source_path: Optional[str] = None
+
+    @property
+    def workplace_mode(self) -> bool:
+        return self.mode == "workplace"
 
     # -- helpers ------------------------------------------------------------
     def user_policy(self, user: str) -> Optional[UserPolicy]:
@@ -805,6 +847,10 @@ class Config:
             raise ConfigError("updates.repository must be a GitHub repository of the form owner/name")
         cfg.api = _fill(ApiConfig, raw.get("api"))
         cfg.fleet = _fill(FleetConfig, raw.get("fleet"))
+        cfg.mode = str(raw.get("mode") or "parental").strip().lower()
+        if cfg.mode not in MODES:
+            raise ConfigError(f"mode must be parental or workplace (got {raw.get('mode')!r})")
+        cfg.workplace = parse_workplace(raw.get("workplace"))
 
         tl_raw = dict(raw.get("time_limits") or {})
         users_raw = tl_raw.pop("users", []) or []
@@ -943,6 +989,7 @@ class Config:
             normalize_site(k) or str(k).lower().lstrip("*.").strip(): str(v).lower()
             for k, v in (cfg.activity.site_categories or {}).items()
         }
+        _apply_mode(cfg)
         _warn_unmatchable_sites(cfg)
         return cfg
 
@@ -1288,6 +1335,103 @@ def parse_focus(raw: Any, name: str) -> FocusConfig:
     return focus
 
 
+_HOURS_PART = re.compile(r"^\s*([a-z][a-z,\- ]*?)\s+(off|never|none|\d.*)$")
+
+
+def hours_from_text(text: str) -> dict[str, str]:
+    """Work hours written on one line - what a text field in Home Assistant holds - as the
+    mapping ``work_hours`` takes: ``"mon-fri 08:00-17:00; sat 09:00-12:00"`` ->
+    ``{"mon-fri": "08:00-17:00", "sat": "09:00-12:00"}``.  ``off`` is a day off; a day not
+    named is one too.  ``ValueError`` for a part that is not "<days> <hours>"."""
+    out: dict[str, str] = {}
+    for part in re.split(r"[;\n]+", str(text).strip().lower()):
+        if not part.strip():
+            continue
+        match = _HOURS_PART.match(part)
+        if not match:
+            raise ValueError(f"{part.strip()!r} is not <days> <hours> (e.g. mon-fri 08:00-17:00, or sun off)")
+        days, hours = match.group(1).strip().rstrip(","), match.group(2).strip()
+        _day_indexes(days)   # ConfigError for a day that is not one
+        out[days] = "never" if hours in ("off", "never", "none") else hours
+    if not out:
+        raise ValueError("no work hours given")
+    return out
+
+
+def parse_workplace(raw: Any) -> WorkplaceConfig:
+    """The ``workplace:`` section.  It is checked whatever the mode, so that a mistake in it
+    shows before the switch to workplace mode, not after."""
+    if raw is not None and not isinstance(raw, dict):
+        raise ConfigError("workplace must be a mapping")
+    wp = _fill(WorkplaceConfig, raw, lenient=("work_hours",))
+    wp.work_apps = _parse_apps(wp.work_apps, "workplace.work_apps")
+    wp.work_sites = _parse_sites(wp.work_sites, "workplace.work_sites")
+    wp.work_categories = _parse_names(wp.work_categories)
+    wp.users = _parse_names(wp.users)
+    wp.exclude_users = _parse_names(wp.exclude_users)
+    hours = wp.work_hours
+    if isinstance(hours, str) and hours.strip().lower() in ("", "all", "always", "any", "*"):
+        hours = None   # "always" is the same as not setting it
+    wp.work_hours = hours
+    wp.work_windows = {}
+    if hours is not None:
+        try:
+            if isinstance(hours, str) and re.search(r"[a-z]", hours.lower()):
+                hours = hours_from_text(hours)   # "mon-fri 08:00-17:00; sat off" (one line)
+            # a day without hours is a day off: nothing is recorded on it (the tail of a
+            # night shift that runs past midnight is kept)
+            wp.work_windows = by_day_windows(hours, empty_is_open=False)
+        except (ConfigError, ValueError, TypeError, AttributeError) as exc:
+            raise ConfigError(f"workplace.work_hours: {exc}") from None
+    if not 1 <= wp.my_data_port <= 65535:
+        raise ConfigError(f"workplace.my_data_port must be between 1 and 65535 (got {wp.my_data_port!r})")
+    notice = " ".join(str(wp.notice or "").split()) or DEFAULT_WORKPLACE_NOTICE
+    if len(notice) > MAX_NOTICE_LENGTH:
+        log.warning("workplace.notice is longer than a tray message can show (%d characters); it is cut to %d",
+                    len(notice), MAX_NOTICE_LENGTH)
+        notice = notice[:MAX_NOTICE_LENGTH]
+    wp.notice = notice
+    return wp
+
+
+def _apply_mode(cfg: "Config") -> None:
+    """Workplace mode: nothing of parental control is in force.
+
+    The users of ``time_limits`` are set aside (``parental_users``: kept for switching back
+    and for lifting the login blocks they may still have), nobody unlisted is managed,
+    screenshots are off and the tray icon - the sign that activity is recorded - is on."""
+    if not cfg.workplace_mode:
+        return
+    wp = cfg.workplace
+    tl = cfg.time_limits
+    cfg.parental_users, tl.users = list(tl.users), []
+    tl.manage_unknown_users = False
+    if cfg.parental_users:
+        log.info("mode: workplace - the time limits of %s are not in force (they are kept for parental mode)",
+                 ", ".join(p.name for p in cfg.parental_users))
+    if cfg.screenshots.enabled:
+        log.warning("mode: workplace - screenshots are never taken; screenshots.enabled is ignored")
+        cfg.screenshots.enabled = False
+    if not cfg.agent.tray_icon:
+        log.warning("mode: workplace - the tray icon shows that activity is recorded and cannot be hidden; "
+                    "agent.tray_icon: false is ignored")
+        cfg.agent.tray_icon = True
+    if not cfg.agent.enabled:
+        log.warning("mode: workplace - without the agent (agent.enabled: false) nobody sees that activity is "
+                    "recorded and nothing but logged-in time can be told")
+    if wp.my_data and wp.my_data_port in (cfg.api.port, cfg.agent.ipc_port):
+        raise ConfigError(f"workplace.my_data_port ({wp.my_data_port}) must differ from api.port and agent.ipc_port")
+    if not (wp.work_apps or wp.work_sites or wp.work_categories):
+        log.warning("mode: workplace - no work programs, websites or categories are declared "
+                    "(workplace.work_apps / work_sites / work_categories): all time counts as other")
+    if wp.work_sites and cfg.activity.url_method == "off":
+        log.warning("workplace.work_sites: with activity.url_method: off no page address is known, so no "
+                    "website counts as work")
+    clash = sorted(set(wp.users) & set(wp.exclude_users))
+    if clash:
+        log.warning("workplace: %s both in users and exclude_users - not recorded", ", ".join(clash))
+
+
 def parse_time_requests(raw: Any) -> TimeRequestsConfig:
     """``time_limits.time_requests``: a mapping, or just true / false."""
     if raw is None:
@@ -1561,6 +1705,9 @@ def _warn_unmatchable_sites(cfg: "Config") -> None:
     for rule in cfg.time_limits.rules:
         for site in rule.sites:
             named.setdefault(site, f"rule {rule.name!r}")
+    if cfg.workplace_mode:
+        for site in cfg.workplace.work_sites:
+            named.setdefault(site, "workplace.work_sites")
     for site, where in sorted(named.items()):
         if registrable_domain(site) != site:
             log.warning("%s: %r can never match - with activity.group_sites_by: registrable and url_method: %s "

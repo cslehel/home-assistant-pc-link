@@ -78,8 +78,9 @@ USER_TRIGGERS = [
     "weekly_summary",
 ]
 PC_TRIGGERS = [
-    "started", "config_reloaded", "parent_unlocked", "pin_wrong", "pin_locked_out", "reboot_pending",
-    "updates_available", "usb_changed", "printer_error", "degraded", "config_invalid",
+    "started", "config_reloaded", "mode_changed", "workplace_changed", "parent_unlocked", "pin_wrong",
+    "pin_locked_out", "reboot_pending", "updates_available", "usb_changed", "printer_error", "degraded",
+    "config_invalid",
 ]
 
 

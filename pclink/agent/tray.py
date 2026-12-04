@@ -99,17 +99,39 @@ STATE_COLORS = {
     "blocked": (0xC0, 0x39, 0x2B),    # red   - out of time / paused / bedtime
     "focus": (0x25, 0x63, 0xEB),      # blue  - focus / homework mode
     "offline": (0x8A, 0x8A, 0x8A),    # grey  - not connected to service
+    # workplace mode
+    "recording": (0x7C, 0x3A, 0xED),      # violet     - work activity is recorded
+    "not_recording": (0x60, 0x7D, 0x8B),  # slate blue - outside the work hours / not recorded
 }
 
 
+def menu_entries(workplace: bool, request_options: list[int], my_data: bool, allow_quit: bool) -> list[str]:
+    """The entries of the tray menu below the status line, in order (pure; unit-tested).
+
+    Parental mode: "Time remaining", "Ask for more time" (when the service offers it).
+    Workplace mode: "My activity" (the employee's own figures) and "What is recorded" -
+    nothing of time limits."""
+    if workplace:
+        entries = (["my_data"] if my_data else []) + ["about"]
+    else:
+        entries = ["status"] + (["time_request"] if request_options else [])
+    return entries + (["quit"] if allow_quit else [])
+
+
 class TrayIcon:
+    ID_MY_DATA = 1026   # "My activity" (workplace mode)
+
     def __init__(self, tooltip: str = "Home Assistant PC Link", on_quit: Optional[Callable[[], None]] = None,
                  on_open: Optional[Callable[[], None]] = None, allow_quit: bool = False,
-                 on_time_request: Optional[Callable[[int], None]] = None):
+                 on_time_request: Optional[Callable[[int], None]] = None,
+                 on_my_data: Optional[Callable[[], None]] = None, workplace: bool = False):
         self.tooltip = tooltip
         self._on_quit = on_quit
         self._on_open = on_open
         self._on_time_request = on_time_request
+        self._on_my_data = on_my_data
+        self.workplace = workplace
+        self._my_data = bool(on_my_data)   # "My activity" offered (the service says whether the user has any)
         self._request_options: list[int] = []   # minutes offered under "Ask for more time"; empty = no such entry
         self._allow_quit = allow_quit
         self._state = "offline"
@@ -172,6 +194,11 @@ class TrayIcon:
         cleaned = time_request_options(options)
         with self._lock:
             self._request_options = cleaned
+
+    def set_my_data(self, offered: bool) -> None:
+        """Whether "My activity" is in the menu (workplace mode; the service says so)."""
+        with self._lock:
+            self._my_data = bool(offered and self._on_my_data)
 
     @property
     def can_notify(self) -> bool:
@@ -449,19 +476,27 @@ class TrayIcon:
         menu = win32gui.CreatePopupMenu()
         with self._lock:
             detail = self._detail
-            options = list(self._request_options)
-        self._menu_options = options   # what the ids of this menu mean, whatever arrives while it is open
-        win32gui.AppendMenu(menu, self._win32con.MF_STRING | self._win32con.MF_GRAYED, self.ID_STATUS, detail[:80] or "PC Link")
-        win32gui.AppendMenu(menu, self._win32con.MF_SEPARATOR, 0, "")
-        win32gui.AppendMenu(menu, self._win32con.MF_STRING, self.ID_OPEN, "Time remaining")
-        if options and self._on_time_request:
             # only offered when the service says a request can be made (a limited user, requests enabled)
-            sub = win32gui.CreatePopupMenu()
-            for ident, label in request_menu_items(options):
-                win32gui.AppendMenu(sub, self._win32con.MF_STRING, ident, label)
-            win32gui.AppendMenu(menu, self._win32con.MF_POPUP, sub, "Ask for more time")
-        if self._allow_quit:
-            win32gui.AppendMenu(menu, self._win32con.MF_STRING, self.ID_QUIT, "Exit")
+            options = list(self._request_options) if self._on_time_request else []
+            my_data = self._my_data
+        self._menu_options = options   # what the ids of this menu mean, whatever arrives while it is open
+        con = self._win32con
+        win32gui.AppendMenu(menu, con.MF_STRING | con.MF_GRAYED, self.ID_STATUS, detail[:80] or "PC Link")
+        win32gui.AppendMenu(menu, con.MF_SEPARATOR, 0, "")
+        for entry in menu_entries(self.workplace, options, my_data, self._allow_quit):
+            if entry == "status":
+                win32gui.AppendMenu(menu, con.MF_STRING, self.ID_OPEN, "Time remaining")
+            elif entry == "time_request":
+                sub = win32gui.CreatePopupMenu()
+                for ident, label in request_menu_items(options):
+                    win32gui.AppendMenu(sub, con.MF_STRING, ident, label)
+                win32gui.AppendMenu(menu, con.MF_POPUP, sub, "Ask for more time")
+            elif entry == "my_data":
+                win32gui.AppendMenu(menu, con.MF_STRING, self.ID_MY_DATA, "My activity...")
+            elif entry == "about":
+                win32gui.AppendMenu(menu, con.MF_STRING, self.ID_OPEN, "What is recorded")
+            elif entry == "quit":
+                win32gui.AppendMenu(menu, con.MF_STRING, self.ID_QUIT, "Exit")
         try:
             pos = win32gui.GetCursorPos()
             win32gui.SetForegroundWindow(self._hwnd)
@@ -484,6 +519,11 @@ class TrayIcon:
                     log.debug("time request failed", exc_info=True)
         elif ident in (self.ID_OPEN, self.ID_STATUS) and self._on_open:
             self._on_open()
+        elif ident == self.ID_MY_DATA and self._on_my_data:
+            try:
+                self._on_my_data()
+            except Exception:  # noqa: BLE001 - never let it end the tray's message loop
+                log.debug("\"My activity\" failed", exc_info=True)
         elif ident == self.ID_QUIT and self._on_quit:
             self._on_quit()
         return True

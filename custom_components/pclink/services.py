@@ -39,8 +39,10 @@ _TARGET_KEYS = (ATTR_DEVICE_ID, ATTR_ENTITY_ID, ATTR_AREA_ID, ATTR_FLOOR_ID, ATT
 
 # Actions that run programs or code on the PC, or change what it runs: only Home Assistant
 # administrators may call them (automations and scripts, which run without a user, still can).
-# Granting time is not among them - the PC guards that with the parent PIN.
-ADMIN_ACTIONS = frozenset({"command", "launch", "reload_config"})
+# Granting time is not among them - the PC guards that with the parent PIN.  Neither is
+# changing what is recorded of employees (set_workplace): the PC takes that only with its
+# admin token, and only Home Assistant administrators may ask for it.
+ADMIN_ACTIONS = frozenset({"command", "launch", "reload_config", "set_workplace"})
 
 # Actions the "PC Link (all PCs)" device can be the target of: they are sent to every PC.
 # The others do one thing on one PC - minutes granted on every PC would be granted several
@@ -48,7 +50,7 @@ ADMIN_ACTIONS = frozenset({"command", "launch", "reload_config"})
 ALL_PCS_ACTIONS = frozenset({
     "block", "unblock", "focus", "focus_off", "extend_bedtime", "breaks", "rule_enabled", "set_rule", "remove_rule",
     "block_item", "unblock_item", "notify", "logoff", "lock", "display", "volume", "close_app", "power",
-    "pin", "pin_lock", "parent_present", "usage_report", "reload_config", "set_profile",
+    "pin", "pin_lock", "parent_present", "usage_report", "reload_config", "set_profile", "set_workplace",
 })
 
 Builder = Callable[[dict[str, Any]], "dict[str, Any] | list[dict[str, Any]]"]
@@ -119,6 +121,15 @@ def _set_rule(data: dict[str, Any]) -> dict[str, Any]:
     return {"action": "rule_set", "user": data[ATTR_USER], "rule": data["rule"], **{k: data[k] for k in _RULE_KEYS if k in data}}
 
 
+# workplace mode: what counts as work and when employees are recorded (the PC's admin token)
+_WORKPLACE_KEYS = ("work_apps", "work_sites", "work_categories", "work_hours", "add", "remove", "reset")
+_WORKPLACE_FIELDS = ("work_apps", "work_sites", "work_categories", "work_hours")
+
+
+def _set_workplace(data: dict[str, Any]) -> dict[str, Any]:
+    return {"action": "set_workplace", **{k: data[k] for k in _WORKPLACE_KEYS if k in data}}
+
+
 # name -> (fields, builder, response)
 SERVICES: dict[str, tuple[dict, Builder, SupportsResponse]] = {
     "add_minutes": ({**_USER, vol.Required("minutes"): vol.All(vol.Coerce(float), vol.Range(min=1, max=1440))},
@@ -184,10 +195,19 @@ SERVICES: dict[str, tuple[dict, Builder, SupportsResponse]] = {
     "set_profile": ({**_OPT_USER, vol.Required("profile"): vol.All(cv.string, vol.Strip, vol.Length(min=1, max=32))},
                     _cmd("set_profile", profile="profile"), SupportsResponse.OPTIONAL),
     "reload_config": ({}, _cmd("reload"), SupportsResponse.OPTIONAL),
+    # work_hours: one line ("mon-fri 08:00-17:00; sat off"), a mapping ({mon-fri: "08:00-17:00"}) or "always";
+    # reset: true (everything back to config.yaml) or the names of the fields to reset
+    "set_workplace": ({vol.Optional("work_apps"): _NAMES, vol.Optional("work_sites"): _NAMES,
+                       vol.Optional("work_categories"): _NAMES,
+                       vol.Optional("work_hours"): vol.Any(vol.All(cv.string, vol.Strip, vol.Length(min=1, max=500)), dict),
+                       vol.Optional("add"): _NAMES, vol.Optional("remove"): _NAMES,
+                       vol.Optional("reset"): vol.Any(cv.boolean, vol.All(cv.ensure_list, [vol.In(_WORKPLACE_FIELDS)]))},
+                      _set_workplace, SupportsResponse.OPTIONAL),
     "command": ({vol.Required("data"): dict}, lambda d: dict(d["data"]), SupportsResponse.OPTIONAL),
 }
 
-_AT_LEAST_ONE = {"volume": ("level", "muted"), "launch": ("name", "command"), "close_app": ("name", "process")}
+_AT_LEAST_ONE = {"volume": ("level", "muted"), "launch": ("name", "command"), "close_app": ("name", "process"),
+                 "set_workplace": _WORKPLACE_KEYS}
 
 
 def _schema(name: str, fields: dict) -> vol.Schema:

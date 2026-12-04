@@ -246,6 +246,15 @@ network surface (besides the outgoing update check and the mDNS announcement).
   app configured under `apps:` by its name stays everyday control. Somebody who
   gets hold of the everyday token can then grant time (subject to the parent
   PIN) but not run programs of their choosing or remove the PIN.
+- The **user simulator relay** (a test tool, [API.md](API.md#user-simulator-relay))
+  is off unless switched on, and switches itself off after 8 hours. Switching it
+  on and every request through it need the admin token. While it is on, the
+  admin token can drive a [user simulator](../tools/usersim/README.md) that
+  somebody started in a user's session: input, programs, log off. It reaches
+  nothing where no simulator runs. The relay passes no token on, and the
+  simulator only accepts a token-less connection that Windows says the PC Link
+  service owns. Relayed requests are written to the event log, and in workplace
+  mode no screenshot is passed on.
 - **Use HTTPS** when the API is open to the network (`pclink make-cert`,
   [API.md](API.md#https)): over plain HTTP every device on the network that
   can listen in reads the token. Home Assistant pins the certificate's

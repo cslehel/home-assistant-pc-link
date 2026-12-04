@@ -209,6 +209,23 @@ service registers `pclink.exe service` as its binary and starts agents as
   build workflow only runs with a certificate). The build workflow installs
   the service on a real Windows machine; the rest is checked by hand.
 
+## Testing on a real PC from the user's side
+
+[`tools/usersim`](../tools/usersim/README.md) is a user simulator: a portable
+`pclink-usersim.exe` that runs in the session of a test account (a child's in
+parental mode, an employee's in workplace mode). Over HTTP it uses programs
+(stand-ins of any name) and websites, goes idle, plays sound, locks the screen
+and tampers with the agent. Meanwhile it records what the user experiences:
+programs and tabs closed, notifications, message boxes, lock and log off.
+Scenarios such as `smoke`, `blocked_app`, `time_up`, `measure`, `security` and
+`workplace_privacy` compare that with PC Link's API. It is reached through the
+API's relay (`pclink/usersim_relay.py`, the *User simulator relay* switch) or
+directly with `--lan`. Build it with
+`venv\Scripts\python.exe tools\usersim\build.py`. `tests/test_usersim.py`
+covers its pure parts and its HTTP server on any OS, and
+`tests/test_usersim_relay.py` the relay end to end (on Windows also whom the
+simulator trusts without a token).
+
 ## Releasing
 
 1. Bump the version in `pclink/__init__.py`, `pyproject.toml` and

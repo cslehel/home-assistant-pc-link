@@ -333,6 +333,29 @@ set_profile:
 reload_config:
   fields:
     device_id: *device
+set_workplace:
+  fields:
+    device_id: *device
+    work_apps:
+      example: "[excel.exe, winword.exe, outlook.exe]"
+      selector: {text: {multiple: true}}
+    work_sites:
+      example: "[office.com, github.com]"
+      selector: {text: {multiple: true}}
+    work_categories:
+      example: "[education]"
+      selector: {text: {multiple: true}}
+    work_hours:
+      example: "mon-fri 08:00-17:00; sat off"
+      selector: {text: {}}
+    add:
+      example: "[code.exe, gitlab.com]"
+      selector: {text: {multiple: true}}
+    remove:
+      example: "[spotify.exe]"
+      selector: {text: {multiple: true}}
+    reset:
+      selector: {boolean: {}}
 command:
   fields:
     device_id: *device

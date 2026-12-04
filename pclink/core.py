@@ -29,9 +29,10 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Optional
 
-from . import __version__
+from . import __version__, usersim_relay
 from .activity import ActivityClassifier
-from .config import AppLauncher, AppRule, Config, ConfigError, CustomCommand, UserPolicy, check_rule_ids, parse_rule
+from .config import (AppLauncher, AppRule, Config, ConfigError, CustomCommand, UserPolicy, WorkplaceConfig, check_rule_ids,
+                     parse_rule)
 from .entities import PC_TRIGGERS, TAMPER_REASONS, USER_TRIGGERS, Entity, EntityFactory, SlugRegistry, catalog_hash
 from .fleet import FleetTracker
 from .logonblock import valid_account_name
@@ -45,6 +46,8 @@ from .timekeeper import Action, TimeKeeper, TimeStatus
 from .util import NO_LIMIT, domain_from_url, human_minutes, local_iana_zone, make_clock, slugify, time_zone
 from .wellbeing import BreakReminder
 from .winsessions import SESSION_EVENT_NAMES, WTS_SESSION_LOGOFF
+from .workplace import (MY_DATA_PATH, OVERRIDABLE, MyDataLinks, app_is_work, change_workplace, hours_summary,
+                        in_work_hours, is_work, norm_app, redact_report, site_verdict, with_overrides, work_kind)
 
 log = logging.getLogger(__name__)
 
@@ -78,6 +81,9 @@ SETTING_TAMPER = "tamper"            # last tampering sign per user: {"reason": 
 SETTING_UTC_OFFSET = "utc_offset"     # the PC's time zone as last seen: {"offset": seconds, "zone": name}
 SETTING_PINNED_ZONE = "time_zone_pinned"   # the IANA zone the clock keeps to without time_limits.time_zone
 SETTING_SAVED_HOURS = "logon_hours_saved"   # logon hours an account had before we blocked it (hex)
+SETTING_MODE = "mode"                 # the mode the service last ran in: parental | workplace
+SETTING_WORKPLACE = "workplace"       # what counts as work and the work hours as set from Home Assistant (over config.yaml)
+SETTING_USERSIM_RELAY = "usersim_relay"   # the relay to the user simulator is on until: {"until": ts, "since": ts}
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
@@ -158,6 +164,21 @@ RULE_FIELDS = ("apps", "sites", "categories", "daily_limit_minutes", "weekly_lim
                "blocked", "warn_at_minutes", "action", "message", "icon")
 PRESENCE_KINDS = ("active", "passive", "idle", "away", "locked")
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+# Workplace mode limits nobody: the commands of parental control are refused there.
+PARENTAL_ACTIONS = frozenset({
+    "add_minutes", "earn", "reward", "set_limit", "set_bonus", "clear_overrides", "block", "unblock", "focus",
+    "focus_off", "extend_bedtime", "bedtime_extension", "rule_enabled", "rule_limit", "rule_set", "set_rule",
+    "rule_remove", "remove_rule", "block_item", "unblock_item", "time_request_answer", "set_profile", "screenshot",
+    "limits", "limit_enabled", "breaks", "parent_present", "pin", "pin_lock", "clear_tamper"})
+PARENTAL_PC_ENTITIES = frozenset({"time_limits_enabled", "parent_pin", "parent_present"})
+WORKPLACE_USER_COMMANDS = frozenset({"volume", "muted", "display", "logoff", "lock", "message"})
+# the PC's entities that change what counts as work and the work hours -> the set_workplace field
+WORKPLACE_ENTITY_COMMANDS = {"workplace_add_work": "add", "workplace_remove_work": "remove",
+                             "workplace_hours": "work_hours", "workplace_reset": "reset"}
+
+
+def _workplace_refusal(what: str) -> dict[str, Any]:
+    return {"ok": False, "error": f"{what} is parental control; this PC is in workplace mode"}
 
 
 @dataclass
@@ -306,6 +327,13 @@ class Orchestrator:
         self._pin_notice: Optional[dict[str, Any]] = None
         self._last_api_push = NEVER
         self._started_event_sent = False
+        # workplace mode: the "My activity" server (loopback only) and the links it accepts;
+        # build_orchestrator sets the factory, which makes the server for a configuration
+        self.my_data_server = None
+        self.my_data_factory: Optional[Callable[[Config], Any]] = None
+        self.my_data_links = MyDataLinks(clock=lambda: self._mono())
+        self._mode_checked = False   # the first tick looks at a switch of mode (see _check_mode)
+        self._wp_cache: Optional[tuple[Any, Any, WorkplaceConfig]] = None   # (config's section, stored, merged)
         for policy in cfg.time_limits.users:
             self._ensure_user(policy.key)
         self._attach_blocker_memory()
@@ -359,7 +387,9 @@ class Orchestrator:
         if blocker is None or not hasattr(blocker, "on_remember"):
             return
         remembered = {}
-        for user in self.timekeeper.managed_users():
+        # (in workplace mode also the users of time_limits, whose blocks are lifted: see _check_mode)
+        users = set(self.timekeeper.managed_users()) | {p.key for p in self.cfg.parental_users if not p.unlimited}
+        for user in sorted(users):
             value = self.store.get_setting(user, SETTING_SAVED_HOURS)
             try:
                 if value:
@@ -426,8 +456,28 @@ class Orchestrator:
                 self.mdns.start()
             except Exception:  # noqa: BLE001
                 log.warning("mDNS advertising failed to start", exc_info=True)
+        self._wire_my_data(self.cfg, first=True)
 
-    _PART_NAMES = {"agent_server": "agent IPC server", "api": "local API"}
+    _PART_NAMES = {"agent_server": "agent IPC server", "api": "local API", "my_data_server": "\"My activity\" page"}
+
+    def _wire_my_data(self, cfg: Config, first: bool = False) -> None:
+        """Start, stop or move the employees' "My activity" server to match ``cfg``: it runs
+        in workplace mode with ``workplace.my_data``, on 127.0.0.1 only."""
+        want = cfg.workplace_mode and cfg.workplace.my_data
+        server = self.my_data_server or self._down.get("my_data_server", (None,))[0]
+        port = getattr(getattr(server, "cfg", None), "port", None)
+        if server is not None and (not want or port != cfg.workplace.my_data_port):
+            self.my_data_server = None
+            self._down.pop("my_data_server", None)
+            try:
+                server.stop()
+            except Exception:  # noqa: BLE001
+                log.debug("stopping the \"My activity\" server failed", exc_info=True)
+            server = None
+        if not want:
+            self.my_data_links.forget()   # links of a page that is gone open nothing
+        elif server is None and self.my_data_factory is not None:
+            self._start_part("my_data_server", self.my_data_factory(cfg), first=first)
 
     def _start_part(self, name: str, part: Any, first: bool = False) -> bool:
         """Start the agent server or the API.  One that cannot start (its port is taken,
@@ -483,7 +533,8 @@ class Orchestrator:
                     self.blocker.unblock(user)
                 except Exception:  # noqa: BLE001
                     log.exception("unblock on stop failed for %s", user)
-        for comp in (self.hwsensors, self.winupdate, self.updater, self.mdns, self.api, self.telemetry, self.devices):
+        for comp in (self.hwsensors, self.winupdate, self.updater, self.mdns, self.api, self.my_data_server,
+                     self.telemetry, self.devices):
             if comp is not None and not hasattr(comp, "stop"):
                 continue
             if comp is not None:
@@ -513,6 +564,9 @@ class Orchestrator:
             if self._agent_may_send(session_id):
                 self._queue(("_bad_report", (session_id, report.invalid)))
             return
+        if self.cfg.workplace_mode:
+            # no window title, page address or media title is kept, whatever an agent sends
+            report = redact_report(report)
         report.received = self._mono()
         self._reports[session_id] = report
         slot = self._agents.get(session_id)
@@ -524,7 +578,7 @@ class Orchestrator:
         the main loop.  Only the kinds we ask for are taken, and only so many per agent:
         the rest is dropped here, before it costs the main loop anything."""
         kind = message.get("type") if isinstance(message, dict) else None
-        if kind not in ("screenshot", "closed", "notified", "time_request", "oversized", "lock_result"):
+        if kind not in ("screenshot", "closed", "notified", "time_request", "oversized", "lock_result", "my_data"):
             return
         if kind == "lock_result" and session_id not in self._lock_requested:
             return
@@ -655,8 +709,14 @@ class Orchestrator:
             by_user.setdefault(s.user, []).append(s)
         for user in by_user:
             self._ensure_user(user)
+        if not self._mode_checked:
+            step("mode", self._check_mode)
         step("tamper", self._apply_pc_tamper, by_user)
-        actions = step("time limits", self.timekeeper.tick, now, by_user, default=[])
+        counted = by_user
+        if self.cfg.workplace_mode:
+            # nobody is limited; the time used is only counted for whom - and when - activity is recorded
+            counted = {u: ss for u, ss in by_user.items() if self.records(u, now)}
+        actions = step("time limits", self.timekeeper.tick, now, counted, default=[])
         for action in actions:
             self._stats["actions"] += 1
             step(f"action {action.kind}", self._execute, action, by_user)
@@ -710,6 +770,109 @@ class Orchestrator:
             "last_good_tick": _iso(self._last_good_tick) if self._last_good_tick else None,
             "dropped_messages": self._stats["dropped_messages"],
         }
+
+    # -- workplace mode ------------------------------------------------------------------
+    @property
+    def wp(self) -> WorkplaceConfig:
+        """``workplace:`` of config.yaml with what was set from Home Assistant on top
+        (``set_workplace``): what counts as work and the work hours.  Worked out again only
+        when either changes."""
+        base = self.cfg.workplace
+        stored = self.store.get_setting(Store.GLOBAL, SETTING_WORKPLACE)
+        cached = self._wp_cache
+        if cached is not None and cached[0] is base and cached[1] is stored:
+            return cached[2]
+        merged = base
+        if isinstance(stored, dict) and stored:
+            try:
+                merged = with_overrides(base, stored)
+            except ConfigError as exc:   # stored by a version that read it differently: config.yaml then
+                log.warning("the work settings set from Home Assistant cannot be used (%s); config.yaml applies", exc)
+        self._wp_cache = (base, stored, merged)
+        return merged
+
+    def workplace_overrides(self) -> dict[str, Any]:
+        stored = self.store.get_setting(Store.GLOBAL, SETTING_WORKPLACE)
+        return dict(stored) if isinstance(stored, dict) else {}
+
+    def _set_workplace(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Change what counts as work and the work hours from Home Assistant (``set_workplace``;
+        the API lets only the admin token send it).  Stored over config.yaml; ``reset`` goes
+        back to the file.  Allowed in either mode: it applies in workplace mode."""
+        before = self.wp
+        try:
+            overrides, after = change_workplace(self.cfg.workplace, self.workplace_overrides(), data)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if overrides:
+            self.store.set_setting(Store.GLOBAL, SETTING_WORKPLACE, overrides)
+        else:
+            self.store.delete_setting(Store.GLOBAL, SETTING_WORKPLACE)
+        def differs(key: str) -> bool:
+            if key == "work_hours":   # by the hours they make, not by how they were written
+                return (before.has_work_hours, before.work_windows) != (after.has_work_hours, after.work_windows)
+            return getattr(before, key) != getattr(after, key)
+
+        changed = [key for key in OVERRIDABLE if differs(key)]
+        if changed:
+            detail = {key: (hours_summary(after) if key == "work_hours" else getattr(after, key)) for key in changed}
+            log.info("work settings changed from Home Assistant: %s", detail)
+            # who is recorded when, and what counts as work, is worth an audit trail
+            self.store.log_event(None, "workplace_set", json.dumps(detail, sort_keys=True)[:500])
+            self._emit_pc_event("workplace_changed", changed=changed)
+            self._perform_resync()
+        return {"ok": True, "changed": changed, "workplace": self.workplace_details()}
+
+    def workplace_details(self) -> dict[str, Any]:
+        """What counts as work and when activity is recorded, as in force (the PC's state)."""
+        wp = self.wp
+        overrides = self.workplace_overrides()
+        return {"apps": list(wp.work_apps), "sites": list(wp.work_sites), "categories": list(wp.work_categories),
+                "work_hours": hours_summary(wp), "unknown_sites_are_work": wp.unknown_sites_are_work,
+                "set_in_home_assistant": [key for key in OVERRIDABLE if key in overrides]}
+
+    def records(self, user: str, now: Optional[datetime] = None) -> bool:
+        """Workplace mode: is the activity of ``user`` recorded (with ``now``: at this moment,
+        i.e. also within the work hours)?  Parental mode: always True (what it records is
+        decided by ``activity.track_unmanaged_users`` and the policies)."""
+        if not self.cfg.workplace_mode:
+            return True
+        wp = self.wp
+        key = user.lower()
+        if key in wp.exclude_users or (wp.users and key not in wp.users):
+            return False
+        return now is None or in_work_hours(wp, now)
+
+    def _check_mode(self) -> None:
+        """Note the mode in force.  On the switch to workplace mode nothing limits anybody any
+        more, so the accounts that were limited in parental mode get their logins back - also
+        after a restart, when the blocks from before are not in memory - with the logon hours
+        an administrator had given them before the first block."""
+        self._mode_checked = True
+        mode = self.cfg.mode
+        previous = self.store.get_setting(Store.GLOBAL, SETTING_MODE)
+        if previous == mode:
+            return
+        if mode == "workplace" and self.blocker is not None:
+            self._attach_blocker_memory()
+            for policy in self.cfg.parental_users:
+                if policy.unlimited:
+                    continue
+                try:
+                    blocked = self.blocker.is_blocked(policy.key)
+                except Exception:  # noqa: BLE001
+                    blocked = None
+                if blocked is not True:   # not blocked, or nothing to read (logoff_only, no such account)
+                    continue
+                if self._apply_block(policy.key, False):
+                    log.info("workplace mode: the login of %s is no longer blocked", policy.key)
+                else:
+                    self._pending_unblocks.add(policy.key)   # tried again with the other blocks (_reassert_blocks)
+        self.store.set_setting(Store.GLOBAL, SETTING_MODE, mode)
+        if previous is not None:
+            log.warning("mode switched from %s to %s", previous, mode)
+            self.store.log_event(None, "mode", f"{previous} -> {mode}")
+            self._emit_pc_event("mode_changed", mode=mode, previous=previous)
 
     def _status(self, user: str, now: datetime) -> TimeStatus:
         """The user's TimeStatus; inside a tick it is worked out once and shared by every step."""
@@ -1222,7 +1385,10 @@ class Orchestrator:
         view.last_activity_tick = now_ts if sessions else None
         if not sessions or last is None:
             return
-        if not self.cfg.activity.track_unmanaged_users and not self.timekeeper.is_managed(user):
+        if self.cfg.workplace_mode:
+            if not self.records(user, now):   # not recorded at all, or outside the work hours
+                return
+        elif not self.cfg.activity.track_unmanaged_users and not self.timekeeper.is_managed(user):
             return
         dt = max(0.0, now_ts - last)
         if dt > 120.0:  # the PC slept or the clock jumped: that time was not spent in the app
@@ -1231,6 +1397,8 @@ class Orchestrator:
             state = "locked" if best.locked else (best.presence or "active")
             if state in PRESENCE_KINDS:
                 self.store.add_hourly(user, now, "presence", state, dt)
+            if self.cfg.workplace_mode:
+                self.store.add_work(user, today, work_kind(self.wp, activity, state), dt)
         if dt <= 0 or not activity.is_active:
             return
         app_label = (activity.app or "").rsplit(".exe", 1)[0] or activity.app or "unknown"
@@ -1723,6 +1891,9 @@ class Orchestrator:
         # itself (inside an ASTER workplace Windows lists none), so it is told how many there are.
         seats = sum(1 for ss in by_user.values() for s in ss if s.state == "active")
         for user, sessions in by_user.items():
+            if self.cfg.workplace_mode:
+                self._push_workplace_status(user, sessions, now, seats)
+                continue
             st = self._status(user, now)
             if st.managed and st.enforcing:
                 if st.effective_remaining_seconds is None:
@@ -1751,6 +1922,110 @@ class Orchestrator:
                 if self._agent_status_sent.get(s.session_id) != shown and \
                         self.agent_server.send(s.session_id, dict(payload, other_seats=others)):
                     self._agent_status_sent[s.session_id] = shown
+
+    def _push_workplace_status(self, user: str, sessions: list[SessionInfo], now: datetime, seats: int) -> None:
+        """The tray in workplace mode: whether this user's activity is recorded right now."""
+        recorded = self.records(user)
+        recording = recorded and self.records(user, now)
+        if not recorded:
+            text = "Your activity is not recorded on this PC"
+        elif recording:
+            text = "Work activity is recorded"
+        else:
+            text = "Not recording now (outside work hours)"
+        my_data = bool(recorded and self.cfg.workplace.my_data)
+        # the agent tells the employee again when the hours they are recorded in change
+        hours = hours_summary(self.wp) if recorded else None
+        payload = {"type": "status", "text": text, "workplace": True, "recorded": recorded, "recording": recording,
+                   "my_data": my_data, "work_hours": hours, "time_requests": []}
+        for s in sessions:
+            others = seats - (s.state == "active")
+            shown = (text, (), others, my_data, hours)
+            if self._agent_status_sent.get(s.session_id) != shown and \
+                    self.agent_server.send(s.session_id, dict(payload, other_seats=others)):
+                self._agent_status_sent[s.session_id] = shown
+
+    def _my_data_request(self, session_id: int) -> None:
+        """An employee chose "My activity" in the tray: their agent gets a link to the page.
+
+        Whose figures the link shows is decided here, by the session the (authenticated)
+        agent belongs to - nothing the agent says names the user."""
+        session = self._session_by_id(session_id)
+        slot = self._agents.get(session_id)
+        user = session.user if session is not None else (slot.user if slot is not None else None)
+        error = None
+        server = self.my_data_server
+        if not self.cfg.workplace_mode or not self.cfg.workplace.my_data:
+            error = "The \"My activity\" page is not available on this PC."
+        elif not user or not self.records(user):
+            error = "Your activity is not recorded on this PC."
+        elif server is None:
+            error = "The \"My activity\" page cannot be opened right now; try again in a minute."
+        if error is not None:
+            self._send_agent([session_id], {"type": "my_data", "error": error})
+            return
+        token = self.my_data_links.issue(user)
+        url = f"http://127.0.0.1:{server.port}{MY_DATA_PATH}?t={token}"
+        if self._send_agent([session_id], {"type": "my_data", "url": url}):
+            log.info("\"My activity\" opened for %s (session %s)", user, session_id)
+
+    def api_my_data(self, token: Optional[str]) -> Optional[dict[str, Any]]:
+        """The figures behind a "My activity" link; None when it is no (valid) link."""
+        user = self.my_data_links.user(token)
+        if user is None or not self.cfg.workplace_mode:
+            return None
+        with self._lock:
+            return self.my_data(user, self.clock())
+
+    def my_data(self, user: str, now: datetime) -> dict[str, Any]:
+        """What an employee sees of themselves: exactly what is recorded about them."""
+        wp = self.wp
+        today = now.date()
+
+        def minutes(kinds: dict[str, float]) -> dict[str, float]:
+            return {f"{k}_minutes": round(kinds.get(k, 0.0) / 60, 1)
+                    for k in ("work", "other", "idle", "away", "locked", "unknown")}
+
+        days = [{"date": (today - timedelta(days=offset)).isoformat(),
+                 **minutes(self.store.work_day(user, today - timedelta(days=offset)))}
+                for offset in range(6, -1, -1)]
+        week = minutes(self.store.work_range(user, self.timekeeper.week_start(today), today))
+        browsers = {norm_app(b) for b in self.cfg.activity.browsers}
+        apps = []
+        for name, secs in self.store.top_apps(user, today, 25):
+            label = name.split(":", 1)[-1]
+            verdict = "browser" if norm_app(label) in browsers else ("work" if app_is_work(wp, label) else "other")
+            apps.append({"name": label, "minutes": round(secs / 60, 1), "verdict": verdict})
+        sites = [{"name": domain, "minutes": round(secs / 60, 1),
+                  "verdict": site_verdict(wp, domain, self.classifier.site_category(domain))}
+                 for domain, secs in self.store.top_sites(user, today, 25)]
+        hours = None
+        if wp.has_work_hours:
+            hours = {day: ", ".join(f"{s // 60:02d}:{s % 60:02d}-{e // 60:02d}:{e % 60:02d}"
+                                    for s, e in wp.work_windows.get(i, []) if e > s) or "off"
+                     for i, day in enumerate(DAYS)}
+        return {
+            "user": user, "name": user, "device": self.cfg.device.name, "date": today.isoformat(),
+            "recording": self.records(user, now), "excluded": not self.records(user),
+            "in_work_hours": in_work_hours(wp, now),
+            "today": days[-1], "days": days, "week": week,
+            "apps": [a for a in apps if a["minutes"] >= 0.5], "sites": [s for s in sites if s["minutes"] >= 0.5],
+            "declared": {"apps": list(wp.work_apps), "sites": list(wp.work_sites),
+                         "categories": list(wp.work_categories), "unknown_sites_are_work": wp.unknown_sites_are_work},
+            "work_hours": hours,
+            "retention_days": self.cfg.storage.retention_days,
+            "link_hours": round(self.my_data_links.ttl / 3600),
+            "recorded": [
+                "when you are logged in, and whether you are at the PC: active, idle (no input for a while), "
+                "away or with the screen locked",
+                "the name of the program in front (e.g. excel) and, in a browser, the website (e.g. github.com)",
+                "time per day at work programs and websites and at other ones",
+            ],
+            "not_recorded": [
+                "screenshots", "window titles, document or file names", "page addresses (only the website's name)",
+                "what you type", "the titles of music or videos that play",
+            ],
+        }
 
     # ------------------------------------------------------------------
     # state for Home Assistant
@@ -1843,6 +2118,8 @@ class Orchestrator:
             "tamper_details": {"reason": view.tamper["reason"], "at": _iso(view.tamper.get("ts"), now.tzinfo),
                                "detail": view.tamper.get("detail") or None} if view.tamper else {},
         }
+        if self.cfg.workplace_mode:
+            payload.update(self._workplace_payload(user, now, act))
         if st.managed and policy is not None:
             weekday_default = policy.daily_limits.get(0)
             weekend_default = policy.daily_limits.get(5)
@@ -1959,6 +2236,47 @@ class Orchestrator:
                 }
             )
         return payload
+
+    def _workplace_payload(self, user: str, now: datetime, act: Activity) -> dict[str, Any]:
+        """What workplace mode changes in a user's state: the program and the website in front
+        but no window title, page address or media title, and the time split into work and
+        other (and idle, away, locked) for today and the week."""
+        wp = self.wp
+        today = now.date()
+        kinds = self.store.work_day(user, today)
+        week = self.store.work_range(user, self.timekeeper.week_start(today), today)
+        browsers = {norm_app(b) for b in self.cfg.activity.browsers}
+        other_apps: dict[str, float] = {}
+        for name, secs in self.store.top_apps(user, today, self.cfg.activity.top_n * 3):
+            label = name.split(":", 1)[-1]
+            # (a browser is judged by its websites, listed with those)
+            if norm_app(label) not in browsers and not app_is_work(wp, label) and len(other_apps) < self.cfg.activity.top_n:
+                other_apps[label] = round(secs / 60, 1)
+        other_sites: dict[str, float] = {}
+        for domain, secs in self.store.top_sites(user, today, self.cfg.activity.top_n * 3):
+            if site_verdict(wp, domain, self.classifier.site_category(domain)) == "other" \
+                    and len(other_sites) < self.cfg.activity.top_n:
+                other_sites[domain] = round(secs / 60, 1)
+        return {
+            "activity_details": {"app": act.app, "domain": act.domain, "site_unknown": act.site_unknown,
+                                 "work": is_work(wp, act) if act.is_active else None},
+            "now_playing": None,
+            "media": {},
+            "work_minutes": round(kinds.get("work", 0.0) / 60, 1),
+            "other_minutes": round(kinds.get("other", 0.0) / 60, 1),
+            "work_details": {
+                "recording": self.records(user, now),
+                "in_work_hours": in_work_hours(wp, now),
+                "idle_minutes": round(kinds.get("idle", 0.0) / 60, 1),
+                "away_minutes": round(kinds.get("away", 0.0) / 60, 1),
+                "locked_minutes": round(kinds.get("locked", 0.0) / 60, 1),
+                "unknown_minutes": round(kinds.get("unknown", 0.0) / 60, 1),
+                "week_work_minutes": round(week.get("work", 0.0) / 60, 1),
+                "week_other_minutes": round(week.get("other", 0.0) / 60, 1),
+                "week_idle_minutes": round(week.get("idle", 0.0) / 60, 1),
+            },
+            "other_details": {"apps": other_apps, "sites": other_sites},
+        }
 
     def usage_report(self, user: str, hours: Optional[float] = None, now: Optional[datetime] = None,
                      limit: int = 25) -> dict[str, Any]:
@@ -2218,8 +2536,19 @@ class Orchestrator:
         snap["parent_pin_state"] = ""
         snap["pin_last_refusal"] = self._pin_notice
         snap["service_status"] = "running"
+        until = self.usersim_relay_until()
+        snap["usersim_relay"] = until is not None
+        snap["usersim_relay_details"] = {"until": _iso(until, self.clock().tzinfo) if until else None,
+                                         "hours": usersim_relay.DEFAULT_HOURS}
+        snap["mode"] = self.cfg.mode
+        if self.cfg.workplace_mode:
+            details = self.workplace_details()
+            snap["workplace_details"] = details
+            snap["workplace_hours"] = details["work_hours"]
+            snap["workplace_work_count"] = len(details["apps"]) + len(details["sites"]) + len(details["categories"])
         snap["service_info"] = {
             "version": __version__,
+            "mode": self.cfg.mode,
             "python": sys.version.split()[0],
             "started": datetime.fromtimestamp(self._started_at).isoformat(timespec="seconds"),
             "ticks": self._stats["ticks"],
@@ -2277,7 +2606,10 @@ class Orchestrator:
         return users, entries, catalog_hash(entries)
 
     def _visible_users(self, logged_in: set[str]) -> list[str]:
-        """Users that are reported to Home Assistant (the same set in the catalog and in state)."""
+        """Users that are reported to Home Assistant (the same set in the catalog and in state).
+        In workplace mode: the users whose activity is recorded, and nobody else."""
+        if self.cfg.workplace_mode:
+            return [u for u in sorted(self._users) if self.records(u)]
         return [u for u in sorted(self._users)
                 if self.timekeeper.is_managed(u) or self.cfg.activity.track_unmanaged_users or u in logged_in]
 
@@ -2347,6 +2679,8 @@ class Orchestrator:
         else:
             text = payload.strip() if isinstance(payload, str) else str(payload)
         log.info("HA command %s = %r", object_id, "***" if object_id == "parent_pin" else text[:100])
+        if self.cfg.workplace_mode and object_id in PARENTAL_PC_ENTITIES:
+            return _workplace_refusal(object_id)
         now = self.clock()
         if object_id in ("shutdown", "reboot", "sleep", "hibernate", "cancel_shutdown"):
             if not self._power_action(object_id):
@@ -2376,6 +2710,11 @@ class Orchestrator:
             self._push_soon()
         elif object_id == "reload_config":
             self.reload_config()
+        elif object_id == "usersim_relay":   # (on: admin level, the API checks the token)
+            return self.set_usersim_relay(usersim_relay.wants_on(payload if isinstance(payload, bool) else text))
+        elif object_id in WORKPLACE_ENTITY_COMMANDS:   # (admin level: the API checks the token)
+            field = WORKPLACE_ENTITY_COMMANDS[object_id]
+            return self._set_workplace({field: True if field == "reset" else text})
         elif object_id == "check_updates":
             if self.winupdate is not None:
                 self.winupdate.check_now()
@@ -2421,6 +2760,54 @@ class Orchestrator:
             return None
         return self._gate("focus", "focus_on", user, pin)
 
+    # -- the relay to the user simulator (tools/usersim; see usersim_relay) -------------------------
+    def usersim_relay_until(self) -> Optional[float]:
+        """When the relay switches itself off; None while it is off.  Its time being up switches
+        it off here, which the event log notes."""
+        stored = self.store.get_setting(Store.GLOBAL, SETTING_USERSIM_RELAY)
+        if stored is None:
+            return None
+        until = usersim_relay.relay_until(stored, self.clock().timestamp())
+        if until is None:
+            self.store.delete_setting(Store.GLOBAL, SETTING_USERSIM_RELAY)
+            self.store.log_event(None, "usersim_relay", "off: its time was up")
+            log.info("user simulator relay: off, its time was up")
+            self._push_soon()
+        return until
+
+    def set_usersim_relay(self, on: bool, hours: Any = None) -> dict[str, Any]:
+        """Switch the relay on for ``hours`` (``usersim_relay.DEFAULT_HOURS``) or off."""
+        now = self.clock()
+        if on:
+            length = usersim_relay.hours_value(hours)
+            until = now.timestamp() + length * 3600
+            self.store.set_setting(Store.GLOBAL, SETTING_USERSIM_RELAY, {"until": until, "since": now.timestamp()})
+            self.store.log_event(None, "usersim_relay", f"on for {length:g} h, until {_iso(until, now.tzinfo)}")
+            log.warning("user simulator relay: on for %g h (the admin token can drive a simulator in a user's session)",
+                        length)
+            result: dict[str, Any] = {"ok": True, "on": True, "until": _iso(until, now.tzinfo)}
+        else:
+            if self.store.get_setting(Store.GLOBAL, SETTING_USERSIM_RELAY) is not None:
+                self.store.delete_setting(Store.GLOBAL, SETTING_USERSIM_RELAY)
+                self.store.log_event(None, "usersim_relay", "off")
+                log.info("user simulator relay: off")
+            result = {"ok": True, "on": False}
+        self._push_soon()
+        return result
+
+    def api_usersim(self, user: Optional[str]) -> dict[str, Any]:
+        """For the API's relay: is it on, and the sessions of ``user`` (of everybody without one)."""
+        with self._lock:
+            until = self.usersim_relay_until()
+            sessions = [s for s in self._last_sessions if s.logged_in and (user is None or s.user == user)]
+            return {"on": until is not None, "until": _iso(until, self.clock().tzinfo) if until else None,
+                    "workplace": self.cfg.workplace_mode, "sessions": [s.session_id for s in sessions],
+                    "users": {s.session_id: s.user for s in sessions}}
+
+    def api_usersim_log(self, user: str, what: str) -> None:
+        """A request the relay passed on to a user's simulator: in the event log, for everybody to see."""
+        self.store.log_event(user, "usersim", _clean(what, 200))
+
     def _push_soon(self) -> None:
         """Something every payload shows changed: send the API clients the state on the next tick."""
         self._last_api_push = NEVER
@@ -2434,6 +2821,8 @@ class Orchestrator:
         if user is None or sub is None or user not in self._users:
             log.warning("command for unknown user: %s", _clean(rest, 80))
             return {"ok": False, "error": "unknown user"}
+        if self.cfg.workplace_mode and sub not in WORKPLACE_USER_COMMANDS:
+            return _workplace_refusal(sub)
         today = now.date()
         tk = self.timekeeper
         policy = tk.policy_for(user)
@@ -2586,6 +2975,14 @@ class Orchestrator:
 
     def _dispatch_json(self, data: dict[str, Any]) -> dict[str, Any]:
         action = str(data.get("action", "")).lower()
+        if self.cfg.workplace_mode and action in PARENTAL_ACTIONS:
+            return _workplace_refusal(action)
+        if action == "set_workplace":   # (admin level: the API checks the token)
+            log.info("JSON command: %s", _redact(data))
+            return self._set_workplace(data)
+        if action == "usersim_relay":   # (on: admin level, the API checks the token)
+            log.info("JSON command: %s", _redact(data))
+            return self.set_usersim_relay(usersim_relay.wants_on(data.get("on", True)), data.get("hours"))
         user = str(data.get("user") or "").strip().lower() or None
         if user is None and data.get("user") is not None:
             # an empty name (a template that rendered to nothing) must not mean "everyone"
@@ -2982,7 +3379,7 @@ class Orchestrator:
     # -- screenshots ------------------------------------------------------------------------
     def screenshot_allowed(self, user: str) -> bool:
         sc = self.cfg.screenshots
-        if not sc.enabled:
+        if not sc.enabled or self.cfg.workplace_mode:   # (the configuration already turns them off there)
             return False
         if sc.users:
             return user.lower() in sc.users
@@ -3053,6 +3450,8 @@ class Orchestrator:
             self._notified(session_id, message)
         elif kind == "time_request":
             self._time_request(session_id, message.get("minutes"))
+        elif kind == "my_data":
+            self._my_data_request(session_id)
         elif kind == "oversized":
             # the agent sent a line the IPC refused - in practice a screenshot too large to carry
             for req_id, info in [(r, i) for r, i in self._pending_screenshots.items() if i["session"] == session_id]:
@@ -3167,6 +3566,8 @@ class Orchestrator:
             for policy in new_cfg.time_limits.users:
                 self._ensure_user(policy.key)
             self._apply_api_config(new_cfg)
+            self._wire_my_data(new_cfg)
+            self._mode_checked = False   # the next tick looks at a switch of mode
             self._attach_blocker_memory()
             if self.launcher is not None and agent_settings(old) != new_agent_settings:
                 self.launcher.agent_settings = new_agent_settings
@@ -3216,6 +3617,8 @@ class Orchestrator:
         live = {f.name: getattr(new_cfg.api, f.name) for f in fields(new_cfg.api)
                 if f.name not in self._API_RESTART_FIELDS and hasattr(current, f.name)}
         server.cfg = replace(current, **live)
+        if hasattr(server, "private_reads"):
+            server.private_reads = new_cfg.workplace_mode   # employees must not read each other's figures
 
     # ------------------------------------------------------------------
     # local API backend
@@ -3437,7 +3840,22 @@ def agent_settings(cfg: Config) -> dict[str, Any]:
         "version": __version__,
         # the agent restarts its own sampling loop when it hangs this long (0: never)
         "poll_watchdog_seconds": getattr(cfg.agent, "poll_watchdog_seconds", 60),
+        # workplace mode: the agent keeps no window title, page address or media title in its
+        # reports, always shows its tray icon and shows the notice once a day
+        "mode": cfg.mode,
+        "workplace_notice": cfg.workplace.notice if cfg.workplace_mode else "",
     }
+
+
+def my_data_server(cfg: Config, backend: Any):
+    """The employees' "My activity" server of workplace mode: plain HTTP on 127.0.0.1 only
+    (the links never leave the PC), the page and the figures behind a link, nothing else."""
+    from .api import ApiServer
+    from .config import ApiConfig
+    from .webui import MY_PAGE
+
+    local = ApiConfig(enabled=True, host="127.0.0.1", port=cfg.workplace.my_data_port, advertise=False)
+    return ApiServer(local, backend, me_html=MY_PAGE, me_only=True)
 
 
 def build_orchestrator(cfg: Config) -> Orchestrator:
@@ -3490,11 +3908,13 @@ def build_orchestrator(cfg: Config) -> Orchestrator:
             validate=orch.validate_agent_token, on_connect=orch.on_agent_connected,
             on_disconnect=orch.on_agent_disconnected, on_message=orch.on_agent_message,
         )
+    orch.my_data_factory = lambda c: my_data_server(c, orch)
     if cfg.api.enabled:
         from .api import ApiServer
         from .webui import SETUP_PAGE
 
         orch.api = ApiServer(cfg.api, orch, html=SETUP_PAGE)
+        orch.api.private_reads = cfg.workplace_mode
         if cfg.api.advertise:
             from .discovery import MdnsAdvertiser
 

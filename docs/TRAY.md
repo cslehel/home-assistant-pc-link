@@ -20,6 +20,19 @@ a smaller footprint and less for antivirus to look at).
   when a parent took a screenshot (`screenshots.notify_user`), and any message
   pushed from Home Assistant.
 
+## Workplace mode
+With `mode: workplace` ([WORKPLACE.md](WORKPLACE.md)) the icon says whether
+work activity is recorded instead of how much time is left, and it cannot be
+switched off (`agent.tray_icon: false` is ignored):
+- **violet**: activity is recorded; **slate blue**: not now (outside the work
+  hours, or the account is not recorded); grey: not connected.
+- **Menu**: the status line, **My activity...** (opens the employee's own
+  figures in the browser) and **What is recorded** (shows the notice). Nothing
+  about time limits.
+- **Notice**: a balloon with `workplace.notice` at the first logon of every
+  day, and again whenever the text changes (remembered in
+  `%LOCALAPPDATA%\PCLink\notice.json`).
+
 ## Asking for more time
 When the service offers it (a user with a time limit, and
 `time_limits.time_requests.enabled`), the right-click menu has **Ask for more

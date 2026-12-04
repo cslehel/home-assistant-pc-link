@@ -145,6 +145,38 @@ installs it.
 Windows backends are **injected**, so the whole loop runs against in-memory
 fakes in the test suite on any OS (`tests/test_orchestrator.py`).
 
+## Workplace mode
+
+With `mode: workplace` (see [WORKPLACE.md](WORKPLACE.md)) the configuration
+sets the users of `time_limits` aside (`Config.parental_users`), so nobody is
+managed: the time keeper, the rule engine and the break reminders have nothing
+to do, and the commands of parental control are refused. Step 6 then books
+each recorded second of a user per day as `work`, `other`, `idle`, `away`,
+`locked` or `unknown` (`Store.add_work`, table `work_usage`), only for the
+users `records()` says yes to and only within `workplace.work_hours`. The time
+keeper is only given those users' sessions too.
+
+Window titles, page addresses and media titles are removed by
+`workplace.redact_report`: in the agent before a report is sent, and in the
+service on arrival (`on_agent_report`), whatever an agent sends. The host of
+the page is kept, because work websites are matched on it.
+
+The employees' **My activity** page is a second `ApiServer` (`me_only`) on
+`127.0.0.1:workplace.my_data_port`, started, moved and stopped with the
+configuration (`_wire_my_data`). Its links come from `MyDataLinks`: the agent
+sends `{"type": "my_data"}`, and the service makes a link for the user of
+that agent's session (never a name the agent gives) and sends it back. The
+agent opens it in the default browser only if it is plain HTTP to the
+loopback address and the page's path. On the switch to workplace mode,
+noted as `mode` in the settings, the accounts of `time_limits` that are
+blocked get their logins back (`_check_mode`).
+
+What counts as work and the work hours may be changed from Home Assistant
+(`set_workplace`, admin level; `workplace.change_workplace` is the pure part).
+The result is stored as the `workplace` setting over `config.yaml`, and
+`Orchestrator.wp` - the section in force - merges the two, worked out again
+only when either changes.
+
 ## Enforcement lives in the service, not the agent
 
 All time and rule decisions are made by `TimeKeeper` / `RuleEngine` inside the
@@ -160,6 +192,19 @@ user. With `count_idle: false` / `count_away: false` a modified agent that
 claims to be idle is not counted, and per-app rules see the app name it
 reports; keep the defaults (idle time counts) where that matters. Grants from Home Assistant can additionally be gated
 behind a **parent PIN** (`pin.py`).
+
+## The user simulator relay
+
+The user simulator (`tools/usersim`) is a test tool, not part of the service:
+it runs in the session of a test account and is driven over HTTP. When the
+relay is switched on (admin level, off again after 8 hours),
+`/api/usersim/<user>/...` forwards a request to the simulator in that user's
+session (`pclink/usersim_relay.py`). The relay finds it among the sockets that
+listen on 47400-47409 in that session, and checks that it answers `/ping` as
+the simulator. It forwards over 127.0.0.1 without a token: the simulator trusts
+the connection because Windows' TCP table names the PC Link service process as
+its owner. So a test gets PC Link's HTTPS and admin token, and neither the
+token nor a network port ends up in the user's session.
 
 ## Home Assistant side
 
@@ -223,6 +268,8 @@ pclink/
   rules.py        per-app / per-site limits (daily, weekly), blocklists, focus mode (pure logic)
   presence.py     active / passive / idle / away from the agent's signals (pure logic)
   wellbeing.py    break reminders (pure logic)
+  workplace.py    workplace mode: what counts as work, work hours, report redaction,
+                  "My activity" links (pure logic)
   pin.py          parent PIN gate (pure logic)
   fleet.py        usage of other PCs from Home Assistant (shared budgets) (pure logic)
   activity.py     gaming/browsing/site classification (pure logic)
@@ -232,7 +279,8 @@ pclink/
   config.py       YAML schema + validation
   entities.py     Home Assistant entity definitions for the API catalog (incl. device triggers, camera)
   api.py          optional local REST / WebSocket API (+ entity catalog; write token and read-only token)
-  webui.py        the setup / status page served by the API
+  webui.py        the setup / status page and the employees' "My activity" page
+  usersim_relay.py the API's relay to the user simulator (tools/usersim), a test tool
   discovery.py    mDNS announcement of the API for the Home Assistant integration
   telemetry.py    psutil metrics + top processes
   devices.py      USB devices, removable drives, printers

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ from .browser_url import BrowserUrlReader
 from .capture import MAX_CAPTURE_WIDTH, capture_screen, image_budget
 from .coreaudio import CoreAudio
 from .media import MediaInfoReader
+from ..workplace import MY_DATA_PATH, redact_report
 from .tray import RequestGuard, TrayIcon, request_label, time_request_options
 from .win_activity import Win32Activity, close_app, close_tab, lock_workstation, set_display_power
 from .win_presence import PresenceSignals, toast_suppressed
@@ -48,7 +50,44 @@ CLOSE_BAD_REQUEST = "failed bad request"   # a close request the agent could not
 _REPORT_FIELDS = {f.name for f in fields(AgentReport)}
 
 # requests that are carried out on the command thread, never on the thread reading the connection
-_COMMANDS = {"notify", "lock", "run", "close", "volume", "mute", "display", "screenshot"}
+_COMMANDS = {"notify", "lock", "run", "close", "volume", "mute", "display", "screenshot", "my_data"}
+TRAY_TITLE = "Home Assistant PC Link"
+
+
+def my_data_url_ok(url: Any) -> bool:
+    """Is this a "My activity" link the agent may open (pure; unit-tested)?  Plain HTTP to
+    this PC's loopback address and the page's path - nothing else is ever opened."""
+    if not isinstance(url, str) or len(url) > 400:
+        return False
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == "http" and parts.hostname in ("127.0.0.1", "::1") and bool(port)
+            and parts.path == MY_DATA_PATH and not parts.username and not parts.password)
+
+
+def notice_due(stored: Any, text: str, today: str, hours: Optional[str] = None) -> Optional[str]:
+    """Workplace mode: what the employee is to be told now (pure; unit-tested).
+
+    "notice": the notice - once a day, and again at once when its text changed; "hours":
+    only that the work hours changed (``hours``, as the service says them) since they were
+    last told; None: nothing.  ``stored`` is what was saved when something was last shown."""
+    if not isinstance(stored, dict):
+        return "notice"
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if stored.get("day") != today or stored.get("text") != digest:
+        return "notice"
+    if hours is not None and stored.get("hours") not in (None, hours):
+        return "hours"
+    return None
+
+
+def notice_record(text: str, today: str, hours: Optional[str] = None) -> dict[str, Any]:
+    return {"day": today, "text": hashlib.sha256(text.encode("utf-8")).hexdigest(), "hours": hours}
 
 
 def as_int(value: Any, default: int = 0) -> int:
@@ -295,6 +334,12 @@ def _log_dir() -> str:
 
 
 class Agent:
+    # parental mode unless the settings say otherwise (also for an Agent made without __init__)
+    workplace = False
+    notice = ""
+    _notice_pending = False
+    _notice_hours: Optional[str] = None   # the work hours as the service last said them
+
     def __init__(self, settings: dict[str, Any]):
         self.settings = settings
         self.session_id = int(os.environ.get("PCLINK_SESSION", "-1"))
@@ -316,10 +361,21 @@ class Agent:
         self.presence = PresenceSignals(controller=bool(settings.get("controller_input", True)))
         self.media = MediaInfoReader(bool(settings.get("now_playing", True)), settings.get("media_apps", []), list(self.browsers))
         self.urls = BrowserUrlReader(self.url_method, settings.get("group_sites_by", "registrable")) if self.url_method != "off" else None
-        self.tray = TrayIcon(tooltip=f"{settings.get('device_name', 'PC')} - Home Assistant PC Link",
-                             on_open=self._show_status,
-                             on_time_request=self._request_time) if settings.get("tray_icon", True) else None
+        # workplace mode: reports keep no window title, page address or media title, and the tray
+        # icon - the sign that activity is recorded - is always there
+        self.workplace = settings.get("mode") == "workplace"
+        self.notice = str(settings.get("workplace_notice") or "").strip()
+        if self.workplace:
+            self.tray: Optional[TrayIcon] = TrayIcon(
+                tooltip=f"{settings.get('device_name', 'PC')} - PC Link: work activity is recorded",
+                on_open=self._show_status, on_my_data=self._request_my_data, workplace=True)
+        else:
+            self.tray = TrayIcon(tooltip=f"{settings.get('device_name', 'PC')} - Home Assistant PC Link",
+                                 on_open=self._show_status,
+                                 on_time_request=self._request_time) if settings.get("tray_icon", True) else None
         self._request_guard = RequestGuard()
+        self._my_data_guard = RequestGuard()
+        self._notice_pending = self.workplace and bool(self.notice)
         limit = float(settings.get("poll_watchdog_seconds", WATCHDOG_SECONDS))
         # never shorter than a few polls, whatever poll interval is configured (0 switches it off)
         self.watchdog = Watchdog(max(limit, self.poll * 5) if limit > 0 else 0.0)
@@ -455,6 +511,10 @@ class Agent:
             display_required=signals["display_required"], presentation_mode=signals["presentation_mode"],
             media=self._media, volume=self._volume, muted=self._muted, agent_version=__version__, **extra,
         )
+        if self.workplace:
+            # what is in front stays in this session: the program and the website, nothing more
+            report = redact_report(report)
+            host = report.host
         signature = (report.signature(), host)
         changed = signature != self._last_signature
         due = time.time() - self._last_report >= self.heartbeat
@@ -479,6 +539,7 @@ class Agent:
     def _update_tray_connection(self) -> None:
         if self.tray is None:
             return
+        self._maybe_show_notice()
         connected = self.client.connected.is_set()
         if connected == self._tray_connected:
             return
@@ -535,6 +596,15 @@ class Agent:
         remaining = data.get("remaining_minutes")
         if self.tray is None:
             return
+        if self.workplace:
+            # nothing of time limits: whether activity is recorded right now, and "My activity"
+            hours = data.get("work_hours")
+            if isinstance(hours, str) and hours[:200] != self._notice_hours:
+                self._notice_hours = hours[:200]
+                self._notice_pending = bool(self.notice)   # told on the next poll, when they changed
+            self.tray.set_my_data(data.get("my_data") is not False)
+            self.tray.update("recording" if data.get("recording") else "not_recording", detail=text)
+            return
         self.tray.set_time_requests(data.get("time_requests"))   # absent or empty: the menu entry is not shown
         if "paused" in text.lower() or "outside" in text.lower() or "bedtime" in text.lower() or (isinstance(remaining, (int, float)) and remaining <= 0):
             state = "blocked"
@@ -547,8 +617,90 @@ class Agent:
         self.tray.update(state, detail=text)
 
     def _show_status(self) -> None:
-        if self.tray is not None:
-            self.tray.notify("Home Assistant PC Link", self._status_text or "No time limit", "info")
+        if self.tray is None:
+            return
+        if self.workplace:
+            status = self._status_text if self._status_text and self._status_text != "Connecting..." else ""
+            self.tray.notify(status or TRAY_TITLE, self.notice or "Work activity on this PC is recorded.", "info")
+            return
+        self.tray.notify(TRAY_TITLE, self._status_text or "No time limit", "info")
+
+    # -- workplace mode --------------------------------------------------------
+    @staticmethod
+    def _notice_file() -> str:
+        return os.path.join(os.path.dirname(_log_dir()), "notice.json")
+
+    def _maybe_show_notice(self) -> None:
+        """Workplace mode: tell the employee once a day (and whenever the text changed) that
+        activity is recorded - as a balloon, as soon as the tray can show one."""
+        if not self._notice_pending or self.tray is None or not self.tray.can_notify:
+            return
+        status = getattr(self, "_last_status", None)
+        if status is None:
+            return   # the service has not said yet whether this account is recorded at all
+        self._notice_pending = False
+        if status.get("recorded") is False:
+            return   # an excluded account (an administrator): nothing about it is recorded
+        today = time.strftime("%Y-%m-%d")
+        path = self._notice_file()
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                stored = json.load(fh)
+        except (OSError, ValueError):
+            stored = None
+        hours = self._notice_hours
+        due = notice_due(stored, self.notice, today, hours)
+        if due is None:
+            if hours is not None and isinstance(stored, dict) and stored.get("hours") != hours:
+                self._save_notice(path, dict(stored, hours=hours))   # (a record from before hours were kept)
+            return
+        message = self.notice if due == "notice" else f"The hours your work activity is recorded in have changed: {hours}."
+        if not self.tray.notify(TRAY_TITLE, message[:255], "info"):
+            self._notice_pending = True   # the icon went away meanwhile: on the next poll
+            return
+        self._save_notice(path, notice_record(self.notice, today, hours))
+
+    @staticmethod
+    def _save_notice(path: str, record: dict[str, Any]) -> None:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(record, fh)
+        except OSError:
+            log.debug("could not note that the notice was shown", exc_info=True)
+
+    def _request_my_data(self) -> None:
+        """The employee chose "My activity" (called on the tray's thread): the service answers
+        with a link to the page, which is opened in the default browser."""
+        if not self._my_data_guard.allow(time.monotonic()):
+            return
+        if not self.client.send({"type": "my_data"}):
+            self._my_data_guard.undo()
+            if self.tray is not None:
+                self.tray.notify(TRAY_TITLE, "Not connected to the PC Link service; try again in a moment.", "info")
+
+    def _open_my_data(self, msg: dict[str, Any]) -> None:
+        """The service's answer to "My activity": a link to open, or why there is none."""
+        url = msg.get("url")
+        if not url:
+            if self.tray is not None:
+                self.tray.notify(TRAY_TITLE, str(msg.get("error") or "\"My activity\" is not available.")[:255], "info")
+            return
+        if not my_data_url_ok(url):
+            log.warning("refused to open a \"My activity\" link that is not one")
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(url)  # type: ignore[attr-defined]  # the default browser, as the user
+            else:
+                import webbrowser
+
+                webbrowser.open(url)
+            log.info("\"My activity\" opened")
+        except OSError as exc:
+            log.warning("could not open \"My activity\": %s", exc)
+            if self.tray is not None:
+                self.tray.notify(TRAY_TITLE, "The browser could not be opened.", "info")
 
     # -- messages from the service -------------------------------------------
     def _on_message(self, msg: dict[str, Any]) -> None:
@@ -621,7 +773,13 @@ class Agent:
             done = wake() if (on and wake is not None) else set_display_power(on)
             log.info("service requested display %s: %s", "on" if on else "off", "done" if done else "failed")
         elif kind == "screenshot":
+            if self.workplace:   # never in workplace mode, whatever asks (the service does not)
+                log.warning("screenshot request refused: workplace mode")
+                self._refuse(msg, "refused: workplace mode")
+                return
             self._start_screenshot(msg)
+        elif kind == "my_data":
+            self._open_my_data(msg)
         elif kind == "hello_ok":
             self._tray_connected = True
             # a fresh connection: the next poll reports at once instead of after the heartbeat

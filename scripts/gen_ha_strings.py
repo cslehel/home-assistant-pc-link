@@ -103,6 +103,15 @@ services = {
                        device_id=device, user={"name": "User", "description": "Windows login name; leave empty for every user that has the profile."},
                        profile={"name": "Profile", "description": "Name of the profile; normal returns to the usual limits."}, pin=pin),
     "reload_config": svc("Reload configuration", "Reload config.yaml on the PC.", device_id=device),
+    "set_workplace": svc("Set work programs, websites and hours", "Workplace mode: change what counts as work and when activity is recorded, over the PC's configuration file. Only the fields given change. Needs the PC's admin token and a Home Assistant administrator. Employees see the result on their My activity page, and are told when the hours change.",
+                         device_id=device,
+                         work_apps={"name": "Work programs", "description": "The whole list of programs that count as work, such as excel.exe. Replaces the list."},
+                         work_sites={"name": "Work websites", "description": "The whole list of websites that count as work, subdomains included, such as github.com. Replaces the list."},
+                         work_categories={"name": "Work site categories", "description": "Site categories (activity.site_categories on the PC) that count as work. Replaces the list."},
+                         work_hours={"name": "Work hours", "description": "When activity is recorded, such as mon-fri 08:00-17:00; sat 09:00-12:00. A day not named is a day off. The text always records at any hour."},
+                         add={"name": "Add", "description": "Programs (name.exe) or websites to add to the work lists."},
+                         remove={"name": "Remove", "description": "Programs (name.exe) or websites to take off the work lists."},
+                         reset={"name": "Reset", "description": "Go back to the PC's configuration file for everything (in YAML also a list of the fields to reset)."}),
     "command": svc("Raw command", "Send any JSON command the PC's API accepts.", device_id=device,
                    data={"name": "Command", "description": "The command as a JSON object with an action key plus its fields, for example action add_minutes with user kevin and minutes 20."}, pin=pin),  # no braces: Home Assistant reads them as placeholders
 }

@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import pytest
 import voluptuous as vol
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, Unauthorized
 from homeassistant.helpers import device_registry as dr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -126,3 +126,28 @@ async def test_rule_editing_and_display_actions(hass: HomeAssistant, fake_client
         await call(DOMAIN, "set_rule", {"user": "kevin", "rule": "X", "rule_action": "explode"}, blocking=True)
     with pytest.raises(vol.Invalid):
         await call(DOMAIN, "display", {"user": "kevin"}, blocking=True)
+
+
+async def test_set_workplace_builds_the_command_and_is_for_administrators(hass: HomeAssistant, fake_client, entry_data,
+                                                                          hass_read_only_user) -> None:
+    """What counts as work and when employees are recorded: the PC takes it with its admin token
+    only, and here only a Home Assistant administrator (or an automation) may ask."""
+    await setup_entry(hass, entry_data)
+    client = fake_client.instances[-1]
+    call = hass.services.async_call
+    response = await call(DOMAIN, "set_workplace", {"work_apps": "excel.exe", "work_hours": " mon-fri 08:00-17:00 ",
+                                                    "add": ["code.exe", "github.com"], "reset": ["work_categories"]},
+                          blocking=True, return_response=True)
+    assert response == {"results": {"testpc": {"ok": True, "echo": "set_workplace"}}}
+    await call(DOMAIN, "set_workplace", {"work_hours": {"mon-fri": "08:00-17:00"}, "reset": True}, blocking=True)
+    assert client.commands == [
+        {"action": "set_workplace", "work_apps": ["excel.exe"], "work_hours": "mon-fri 08:00-17:00",
+         "add": ["code.exe", "github.com"], "reset": ["work_categories"]},
+        {"action": "set_workplace", "work_hours": {"mon-fri": "08:00-17:00"}, "reset": True},
+    ]
+    for bad in ({}, {"reset": ["everything"]}, {"work_hours": ""}):
+        with pytest.raises(vol.Invalid):
+            await call(DOMAIN, "set_workplace", bad, blocking=True)
+    with pytest.raises(Unauthorized):
+        await call(DOMAIN, "set_workplace", {"add": ["x.exe"]}, blocking=True, context=Context(user_id=hass_read_only_user.id))
+    assert len(client.commands) == 2

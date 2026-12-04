@@ -1,4 +1,5 @@
-"""The small local setup / status page served by the API (``api.enabled``)."""
+"""The small local pages served by the API: the setup / status page (``api.enabled``) and,
+in workplace mode, the employees' "My activity" page."""
 from __future__ import annotations
 
 SETUP_PAGE = r"""<!doctype html>
@@ -174,6 +175,170 @@ SETUP_PAGE = r"""<!doctype html>
   $("reload").onclick = () => api("/api/reload", { method: "POST" }).then((r) => { $("msg").textContent = r.ok ? "Reloaded." : ("Failed: " + r.error); refresh(); }).catch((e) => { $("msg").textContent = "Error: " + e.message; });
   refresh();
   setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# The employees' own figures in workplace mode ("My activity" in the tray; docs/WORKPLACE.md).
+# Served by the "My activity" server on 127.0.0.1 only.  The page holds no data: the tray
+# opens it as /me?t=<link>, it moves the link out of the address bar into this tab's
+# sessionStorage and sends it with every request; the service answers with the figures of
+# the employee it gave that link to.
+MY_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>My activity</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --fg:#1d232a; --muted:#6b7480; --line:#e2e5ea; --work:#2563eb; --other:#e6a217;
+          --idle:#9aa4b2; --away:#c7cdd6; --locked:#5b6470; --ok:#2ea043; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14181d; --card:#1c2129; --fg:#e6e9ee; --muted:#98a2b3; --line:#2b323c;
+          --idle:#5d6673; --away:#3a424d; --locked:#8a94a3; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:14px 18px; border-bottom:1px solid var(--line); background:var(--card); }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  main { max-width:1000px; margin:0 auto; padding:18px; display:grid; gap:18px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; min-width:0; overflow-x:auto; }
+  .card h2 { margin:0 0 10px; font-size:14px; letter-spacing:.02em; text-transform:uppercase; color:var(--muted); }
+  .wide { grid-column: 1 / -1; }
+  .muted { color:var(--muted); }
+  .pill { display:inline-block; padding:2px 10px; border-radius:999px; font-size:13px; background:var(--line); }
+  .pill.on { background:#e7e2fb; color:#4c1d95; } .pill.off { background:var(--line); color:var(--muted); }
+  .tiles { display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap:10px; }
+  .tile { border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .tile b { display:block; font-size:22px; }
+  .tile i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:baseline; }
+  .stack { display:flex; height:12px; border-radius:6px; overflow:hidden; background:var(--line); margin:12px 0 4px; }
+  .stack > span { display:block; height:100%; }
+  .work { background:var(--work); } .other { background:var(--other); } .idle { background:var(--idle); }
+  .away { background:var(--away); } .locked { background:var(--locked); }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  th.num, td.num { text-align:right; white-space:nowrap; }
+  td.day { white-space:nowrap; }
+  @media (max-width: 640px) { .daybar { display:none; } main { padding:10px; gap:10px; } }
+  .tag { display:inline-block; padding:0 8px; border-radius:999px; font-size:12px; }
+  .tag.work { background:#dbe7fe; color:#1e40af; } .tag.other { background:#fff3d6; color:#7a4b00; }
+  .tag.partly { background:#e8eefc; color:#3b4a6b; } .tag.browser { background:var(--line); color:var(--muted); }
+  ul { margin:6px 0; padding-left:20px; }
+  #msg { padding:16px 18px; }
+  button { font:inherit; cursor:pointer; color:var(--fg); background:var(--line); border:1px solid transparent; border-radius:6px; padding:4px 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">My activity</h1>
+  <span id="state" class="pill off">…</span>
+  <button id="refresh" type="button">Refresh</button>
+</header>
+<div id="msg" class="muted">Loading…</div>
+<main id="main" hidden>
+  <section class="card wide">
+    <h2>Today <span class="muted" id="today"></span></h2>
+    <div class="tiles" id="tiles"></div>
+    <div class="stack" id="stack"></div>
+    <div class="muted" id="week"></div>
+  </section>
+  <section class="card wide">
+    <h2>Last 7 days</h2>
+    <table><thead><tr><th>Day</th><th class="num">Work</th><th class="num">Other</th><th class="num">Idle</th><th class="num">Away</th><th class="num">Locked</th><th class="daybar" style="width:35%"></th></tr></thead>
+    <tbody id="days"></tbody></table>
+  </section>
+  <section class="card">
+    <h2>Programs today</h2>
+    <table><tbody id="apps"></tbody></table>
+  </section>
+  <section class="card">
+    <h2>Websites today</h2>
+    <table><tbody id="sites"></tbody></table>
+  </section>
+  <section class="card wide">
+    <h2>What is recorded</h2>
+    <div id="about"></div>
+  </section>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const fmt = (m) => { m = Math.round(Number(m) || 0); return m >= 60 ? Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0") + " min" : m + " min"; };
+  // The link arrives as ?t=...: kept in this tab only and taken out of the address bar (and so out of the history).
+  const store = (() => { try { return window.sessionStorage; } catch { return null; } })();
+  let link = "";
+  try {
+    const params = new URLSearchParams(location.search);
+    if (params.get("t")) { link = params.get("t"); store && store.setItem("pclink_me", link); history.replaceState(null, "", location.pathname); }
+    else { link = (store && store.getItem("pclink_me")) || ""; }
+  } catch {}
+  const KINDS = [["work", "Work"], ["other", "Other"], ["idle", "Idle"], ["away", "Away"], ["locked", "Locked"]];
+  function tiles(t) {
+    return KINDS.map(([k, label]) => `<div class="tile"><span class="muted"><i class="${k}"></i>${label}</span><b>${fmt(t[k + "_minutes"])}</b></div>`).join("");
+  }
+  function stack(t) {
+    const total = KINDS.reduce((s, [k]) => s + (Number(t[k + "_minutes"]) || 0), 0);
+    if (!total) return "";
+    return KINDS.map(([k, label]) => { const v = Number(t[k + "_minutes"]) || 0;
+      return v ? `<span class="${k}" style="width:${(100 * v / total).toFixed(2)}%" title="${label}: ${fmt(v)}"></span>` : ""; }).join("");
+  }
+  const tag = (v) => `<span class="tag ${esc(v)}">${esc({work: "work", other: "other", partly: "partly work", browser: "browser"}[v] || v)}</span>`;
+  const rows = (items, empty) => items.length ? items.map((x) => `<tr><td>${esc(x.name)}</td><td>${tag(x.verdict)}</td><td class="num">${fmt(x.minutes)}</td></tr>`).join("")
+    : `<tr><td class="muted">${empty}</td></tr>`;
+  function render(d) {
+    $("title").textContent = "My activity · " + (d.name || d.user) + " on " + (d.device || "this PC");
+    const st = $("state");
+    st.textContent = d.recording ? "Recording now" : (d.excluded ? "Your activity is not recorded" : "Not recording now (outside work hours)");
+    st.className = "pill " + (d.recording ? "on" : "off");
+    $("today").textContent = d.date || "";
+    $("tiles").innerHTML = tiles(d.today || {});
+    $("stack").innerHTML = stack(d.today || {});
+    const w = d.week || {};
+    $("week").textContent = `This week: ${fmt(w.work_minutes)} work, ${fmt(w.other_minutes)} other, ${fmt(w.idle_minutes)} idle.`;
+    $("days").innerHTML = (d.days || []).slice().reverse().map((day) =>
+      `<tr><td class="day">${esc(day.date)}</td>${KINDS.map(([k]) => `<td class="num">${fmt(day[k + "_minutes"])}</td>`).join("")}<td class="daybar"><div class="stack">${stack(day)}</div></td></tr>`).join("");
+    $("apps").innerHTML = rows(d.apps || [], "Nothing recorded today.");
+    $("sites").innerHTML = rows(d.sites || [], "Nothing recorded today.");
+    const dec = d.declared || {};
+    const list = (xs) => xs && xs.length ? xs.map(esc).join(", ") : "<span class='muted'>none</span>";
+    const hours = d.work_hours ? Object.entries(d.work_hours).map(([day, h]) => `${esc(day)} ${esc(h)}`).join(" · ") : "all day, every day";
+    $("about").innerHTML = `
+      <p><b>Recorded:</b></p><ul>${(d.recorded || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      <p><b>Never recorded:</b></p><ul>${(d.not_recorded || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+      <p><b>Counts as work:</b> programs ${list(dec.apps)}; websites ${list(dec.sites)}${dec.categories && dec.categories.length ? "; site categories " + list(dec.categories) : ""}.
+         A browser is judged by the website in front of it.</p>
+      <p><b>Recorded during:</b> ${hours}.</p>
+      <p class="muted">The figures are kept for ${esc(d.retention_days)} days. This page shows exactly what is recorded about you on this PC.
+         It refreshes every minute; this link works for ${esc(d.link_hours || 8)} hours - open "My activity" from the PC Link icon for a new one.</p>`;
+    $("msg").hidden = true;
+    $("main").hidden = false;
+  }
+  async function refresh() {
+    if (!link) { $("msg").textContent = "Open \"My activity\" from the PC Link icon in the notification area."; return; }
+    try {
+      const r = await fetch("/api/me", { headers: { "Authorization": "Bearer " + link }, cache: "no-store" });
+      if (r.status === 401) {
+        $("main").hidden = true; $("msg").hidden = false;
+        $("msg").textContent = "This link has expired. Open \"My activity\" from the PC Link icon again.";
+        try { store && store.removeItem("pclink_me"); } catch {}
+        link = "";
+        return;
+      }
+      if (!r.ok) throw new Error(r.statusText);
+      render(await r.json());
+    } catch (e) {
+      $("msg").hidden = false;
+      $("msg").textContent = "The PC Link service cannot be reached right now (" + e.message + ").";
+    }
+  }
+  $("refresh").addEventListener("click", refresh);
+  refresh();
+  setInterval(refresh, 60000);
 })();
 </script>
 </body>

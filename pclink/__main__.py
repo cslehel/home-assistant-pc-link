@@ -105,9 +105,11 @@ def cmd_check_config(argv: list[str]) -> int:
     tl = cfg.time_limits
     print(f"config OK: {path}")
     print(f"  device: {cfg.device.name} (id {cfg.device.id})")
+    print(f"  mode:   {cfg.mode}" + (" - activity statistics of employees; nothing is limited, no screenshots"
+                                     if cfg.workplace_mode else " - time limits and parental controls"))
     if cfg.api.enabled:
         reach = "LAN" if cfg.api.host not in ("127.0.0.1", "localhost", "::1") else "this PC only"
-        reads = "reads need a token" if cfg.api.read_token else "reads on this PC need no token"
+        reads = "reads need a token" if (cfg.api.read_token or cfg.workplace_mode) else "reads on this PC need no token"
         tls = bool(getattr(cfg.api, "tls_cert", None))
         print(f"  api:    {'https' if tls else 'http'}://{cfg.api.host}:{cfg.api.port}/ ({reach}; "
               f"token {'set' if cfg.api.token else 'NOT set - read-only'}; "
@@ -118,8 +120,11 @@ def cmd_check_config(argv: list[str]) -> int:
     else:
         print(f"  WARNING: the API is disabled; Home Assistant cannot reach this PC ('{cli_name()} api-token' "
               "prints the api: block to paste in; see docs/HOMEASSISTANT.md)")
-    print(f"  block:  {tl.block_method}; parent PIN: {'set' if tl.pin_enabled else 'not set'}; "
-          f"shared budget: {tl.shared_budget}; week starts {tl.week_start}; time zone: {tl.time_zone or 'the PC setting'}")
+    if cfg.workplace_mode:   # (the days and the work hours follow the time zone)
+        print(f"  week starts {tl.week_start}; time zone: {tl.time_zone or 'the PC setting'}")
+    else:
+        print(f"  block:  {tl.block_method}; parent PIN: {'set' if tl.pin_enabled else 'not set'}; "
+              f"shared budget: {tl.shared_budget}; week starts {tl.week_start}; time zone: {tl.time_zone or 'the PC setting'}")
     print(f"  multiseat: {cfg.multiseat.mode} (ASTER / Hydra Multi-Seat seats); a seat that cannot be locked: "
           f"{cfg.multiseat.lock_fallback}")
     extras = []
@@ -135,6 +140,9 @@ def cmd_check_config(argv: list[str]) -> int:
         extras.append(f"{len(cfg.apps)} app(s)")
     if extras:
         print("  extras: " + ", ".join(extras))
+    if cfg.workplace_mode:
+        _print_workplace(cfg)
+        return 0
     for p in tl.users:
         if p.unlimited:
             print(f"  user {p.name}: unlimited (statistics only)")
@@ -169,6 +177,33 @@ def cmd_check_config(argv: list[str]) -> int:
         print(f"      presence: count_idle={p.count_idle} (after {p.idle_threshold_seconds // 60} min), "
               f"count_away={p.counts_away()}, count_passive={p.count_passive}")
     return 0
+
+
+def _print_workplace(cfg: Config) -> None:
+    """The part of check-config that describes workplace mode."""
+    wp = cfg.workplace
+    days_names = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    who = ", ".join(wp.users) if wp.users else "every user who logs in"
+    print(f"  recorded: {who}" + (f"; never: {', '.join(wp.exclude_users)}" if wp.exclude_users else ""))
+    print(f"  work programs:   {', '.join(wp.work_apps) or '(none)'}")
+    print(f"  work websites:   {', '.join(wp.work_sites) or '(none)'}"
+          + (f"; categories: {', '.join(wp.work_categories)}" if wp.work_categories else "")
+          + ("; pages whose address cannot be read count as work" if wp.unknown_sites_are_work else ""))
+    if wp.has_work_hours:
+        hours = "; ".join(
+            f"{day} " + (", ".join(f"{s // 60:02d}:{s % 60:02d}-{e // 60:02d}:{e % 60:02d}"
+                                   for s, e in wp.work_windows.get(i, []) if e > s) or "-")
+            for i, day in enumerate(days_names))
+        print(f"  work hours (nothing is recorded outside): {hours}")
+    else:
+        print("  work hours: not set - recorded whenever somebody is logged in")
+    print("  \"My activity\" page: " + (f"http://127.0.0.1:{wp.my_data_port}/me (opened from the tray)"
+                                       if wp.my_data else "off"))
+    print(f"  kept for {cfg.storage.retention_days} days (storage.retention_days)")
+    print("  (Home Assistant may have changed the work lists and hours since: its sensor \"Work programs and\n"
+          "   websites\" shows what is in force on the PC)")
+    if cfg.parental_users:
+        print(f"  not in force (parental mode only): time limits of {', '.join(p.name for p in cfg.parental_users)}")
 
 
 def cmd_pin_hash(argv: list[str]) -> int:
@@ -284,7 +319,8 @@ def cmd_unblock_all(argv: list[str]) -> int:
     from .logonblock import make_blocker
 
     blocker = make_blocker(cfg.time_limits.block_method)
-    for p in cfg.time_limits.users:
+    # (in workplace mode the users of time_limits are set aside, but may still be blocked)
+    for p in list(cfg.time_limits.users) + list(cfg.parental_users):
         if p.unlimited:
             continue
         ok = blocker.unblock(p.name)

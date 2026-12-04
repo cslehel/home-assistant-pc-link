@@ -16,3 +16,6 @@ config.local.yaml
 *.spec
 !packaging/pclink.spec
 packaging/pclink.ico
+# copies of the family PCs' configs, API tokens and TLS keys - never commit
+docs/Alien-17-R4/
+docs/Lehel-PC/

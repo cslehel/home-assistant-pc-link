@@ -105,6 +105,8 @@
       "weekly_summary": "{subtype} has a new weekly summary",
       "started": "Service started",
       "config_reloaded": "Configuration reloaded",
+      "mode_changed": "Switched between parental and workplace mode",
+      "workplace_changed": "Work programs, websites or hours changed",
       "parent_unlocked": "Parent PIN entered",
       "pin_wrong": "Wrong parent PIN entered",
       "pin_locked_out": "Parent PIN locked out",
@@ -922,6 +924,44 @@
         "device_id": {
           "name": "PC",
           "description": "The PC to send this to. Optional when only one PC is configured. PC Link (all PCs) sends it to every PC, for the actions where that makes sense."
+        }
+      }
+    },
+    "set_workplace": {
+      "name": "Set work programs, websites and hours",
+      "description": "Workplace mode: change what counts as work and when activity is recorded, over the PC's configuration file. Only the fields given change. Needs the PC's admin token and a Home Assistant administrator. Employees see the result on their My activity page, and are told when the hours change.",
+      "fields": {
+        "device_id": {
+          "name": "PC",
+          "description": "The PC to send this to. Optional when only one PC is configured. PC Link (all PCs) sends it to every PC, for the actions where that makes sense."
+        },
+        "work_apps": {
+          "name": "Work programs",
+          "description": "The whole list of programs that count as work, such as excel.exe. Replaces the list."
+        },
+        "work_sites": {
+          "name": "Work websites",
+          "description": "The whole list of websites that count as work, subdomains included, such as github.com. Replaces the list."
+        },
+        "work_categories": {
+          "name": "Work site categories",
+          "description": "Site categories (activity.site_categories on the PC) that count as work. Replaces the list."
+        },
+        "work_hours": {
+          "name": "Work hours",
+          "description": "When activity is recorded, such as mon-fri 08:00-17:00; sat 09:00-12:00. A day not named is a day off. The text always records at any hour."
+        },
+        "add": {
+          "name": "Add",
+          "description": "Programs (name.exe) or websites to add to the work lists."
+        },
+        "remove": {
+          "name": "Remove",
+          "description": "Programs (name.exe) or websites to take off the work lists."
+        },
+        "reset": {
+          "name": "Reset",
+          "description": "Go back to the PC's configuration file for everything (in YAML also a list of the fields to reset)."
         }
       }
     },

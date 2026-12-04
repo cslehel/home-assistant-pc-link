@@ -37,6 +37,35 @@ hardware_sensors:
   storage: true                  # SMART data; polled every few minutes only
 
 # ----------------------------------------------------------------------
+# Mode (docs/WORKPLACE.md):
+#   parental  - time limits and parental controls for the users below (default)
+#   workplace - activity statistics of employees: time at work programs and
+#               websites and at other ones, idle and away time. Nothing is
+#               limited, no screenshots, no window titles or page addresses; the
+#               tray icon always says that activity is recorded and everybody can
+#               see their own figures ("My activity" in the tray). time_limits:
+#               is kept, but not in force. Check the law where the PC is first
+#               (in the EU the GDPR: tell employees beforehand) - see the docs.
+# ----------------------------------------------------------------------
+mode: parental
+
+workplace:                       # only used with mode: workplace
+  # what counts as work: programs (process names), websites (and their subdomains) and
+  # site categories (activity.site_categories); a browser is judged by its website
+  work_apps: [excel.exe, winword.exe, powerpnt.exe, outlook.exe, olk.exe, onenote.exe,
+              ms-teams.exe, teams.exe, acrobat.exe, acrord32.exe, code.exe]
+  work_sites: [office.com, microsoft365.com, sharepoint.com, github.com]
+  work_categories: []            # e.g. [education]
+  unknown_sites_are_work: false  # a browser page whose address cannot be read
+  # work_hours: {mon-fri: "08:00-17:00"}   # nothing is recorded outside them; not set = always
+  #                                        # (or one line: "mon-fri 08:00-17:00; sat 09:00-12:00")
+  exclude_users: [administrator] # never recorded (IT and service accounts)
+  # users: [anna, bob]           # only these accounts are recorded (default: everybody else)
+  my_data: true                  # "My activity" in the tray: each employee's own figures
+  my_data_port: 47393            # that page's port, on 127.0.0.1 only
+  # notice: "..."                # shown from the tray once a day (default: what is and is not recorded)
+
+# ----------------------------------------------------------------------
 # Time limits. One block per Windows user account (the SAM login name).
 # Multiseat seats (ASTER, Hydra Multi-Seat) are ordinary Windows sessions, so
 # several users can be active at once and each is tracked and limited

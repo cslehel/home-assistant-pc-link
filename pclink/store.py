@@ -49,6 +49,10 @@ CREATE TABLE IF NOT EXISTS usage_hourly (
     user TEXT NOT NULL, hour TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (user, hour, kind, name)
 );
+CREATE TABLE IF NOT EXISTS work_usage (
+    user TEXT NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (user, day, kind)
+);
 """
 
 HOURLY_KEEP_DAYS = 14   # per-hour detail (the "last N hours" report) is kept this long
@@ -113,10 +117,12 @@ class Store:
         self._apps: dict[tuple[str, str], dict[str, float]] = {}
         self._sites: dict[tuple[str, str], dict[str, float]] = {}
         self._rules: dict[tuple[str, str], dict[str, float]] = {}
+        self._work: dict[tuple[str, str], dict[str, float]] = {}   # workplace mode: seconds per kind (work, other, idle ...)
         self._dirty_usage: set[tuple[str, str]] = set()
         self._dirty_apps: set[tuple[str, str]] = set()
         self._dirty_sites: set[tuple[str, str]] = set()
         self._dirty_rules: set[tuple[str, str]] = set()
+        self._dirty_work: set[tuple[str, str]] = set()
         self._settings: dict[tuple[str, str], Any] = {}
         self._hourly: dict[tuple[str, str, str, str], float] = {}   # seconds not written yet
         self._load_settings()
@@ -309,6 +315,31 @@ class Store:
         with self._lock:
             return dict(self._bucket(self._rules, "rule_usage", "rule", user, day))
 
+    # -- workplace mode: work / other / idle ... per day ------------------------------
+    def add_work(self, user: str, day: date, kind: str, seconds: float) -> None:
+        """Book ``seconds`` of ``user``'s day as ``kind`` (``workplace.WORK_KINDS``)."""
+        if seconds <= 0 or not kind:
+            return
+        with self._lock:
+            bucket = self._bucket(self._work, "work_usage", "kind", user, day, keep=True)
+            bucket[kind] = bucket.get(kind, 0.0) + seconds
+            self._dirty_work.add((user.lower(), day.isoformat()))
+
+    def work_day(self, user: str, day: date) -> dict[str, float]:
+        """Seconds per kind of one day."""
+        with self._lock:
+            return dict(self._bucket(self._work, "work_usage", "kind", user, day))
+
+    def work_range(self, user: str, start: date, end: date) -> dict[str, float]:
+        """Seconds per kind from ``start`` to ``end`` (both inclusive)."""
+        out: dict[str, float] = {}
+        day = start
+        while day <= end:
+            for kind, secs in self.work_day(user, day).items():
+                out[kind] = out.get(kind, 0.0) + secs
+            day += timedelta(days=1)
+        return out
+
     # -- ranges (weekly budgets) ----------------------------------------------------
     def usage_range(self, user: str, start: date, end: date) -> UsageTotals:
         """Sum of daily totals from ``start`` to ``end`` (both inclusive)."""
@@ -463,7 +494,8 @@ class Store:
     # -- maintenance --------------------------------------------------------
     def flush(self) -> None:
         with self._lock:
-            if not (self._dirty_usage or self._dirty_apps or self._dirty_sites or self._dirty_rules or self._hourly):
+            if not (self._dirty_usage or self._dirty_apps or self._dirty_sites or self._dirty_rules or self._dirty_work
+                    or self._hourly):
                 return
             try:
                 self._db.execute("BEGIN")
@@ -503,6 +535,13 @@ class Store:
                             "ON CONFLICT(user, day, rule) DO UPDATE SET seconds=excluded.seconds",
                             (user, day, rule, secs),
                         )
+                for user, day in self._dirty_work:
+                    for kind, secs in self._work.get((user, day), {}).items():
+                        self._db.execute(
+                            "INSERT INTO work_usage(user, day, kind, seconds) VALUES(?,?,?,?) "
+                            "ON CONFLICT(user, day, kind) DO UPDATE SET seconds=excluded.seconds",
+                            (user, day, kind, secs),
+                        )
                 self._db.execute("COMMIT")
             except Exception as exc:  # noqa: BLE001 - whatever went wrong, never leave the transaction open
                 log.error("store flush failed: %s", exc, exc_info=not isinstance(exc, sqlite3.Error))
@@ -515,6 +554,7 @@ class Store:
             self._dirty_apps.clear()
             self._dirty_sites.clear()
             self._dirty_rules.clear()
+            self._dirty_work.clear()
             self._hourly.clear()
             self._evict()
 
@@ -545,7 +585,7 @@ class Store:
                 newest = self._newest_day()
                 reference = min(today, newest) if newest is not None else today
                 cutoff = (reference - timedelta(days=retention_days)).isoformat()
-                for table in ("usage", "app_usage", "site_usage", "rule_usage"):
+                for table in ("usage", "app_usage", "site_usage", "rule_usage", "work_usage"):
                     self._db.execute(f"DELETE FROM {table} WHERE day < ?", (cutoff,))
                 event_cutoff = time.time() - retention_days * 86400
                 if reference < today:
@@ -558,7 +598,7 @@ class Store:
                 for key in [k for k in self._settings if _dated_key_day(k[1]) is not None and _dated_key_day(k[1]) < cutoff]:
                     self.delete_setting(*key)
                 # drop stale in-memory day buckets
-                for cache in (self._usage, self._apps, self._sites, self._rules):
+                for cache in (self._usage, self._apps, self._sites, self._rules, self._work):
                     for key in [k for k in cache if k[1] < cutoff]:
                         cache.pop(key, None)
             except sqlite3.Error as exc:
@@ -577,7 +617,8 @@ class Store:
         (lock held); they are read from the database again when asked for."""
         horizon = ((today or date.today()) - timedelta(days=CACHE_DAYS)).isoformat()
         for cache, dirty in ((self._usage, self._dirty_usage), (self._apps, self._dirty_apps),
-                             (self._sites, self._dirty_sites), (self._rules, self._dirty_rules)):
+                             (self._sites, self._dirty_sites), (self._rules, self._dirty_rules),
+                             (self._work, self._dirty_work)):
             for key in [k for k in cache if k[1] < horizon and k not in dirty]:
                 del cache[key]
 

@@ -1,4 +1,5 @@
-"""Switches (time limits, access paused, focus mode, rules, break reminders, mute, parent at home)."""
+"""Switches (time limits, access paused, focus mode, rules, break reminders, mute, parent at home,
+the user simulator relay)."""
 from __future__ import annotations
 
 from typing import Any, Optional

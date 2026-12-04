@@ -79,7 +79,7 @@ Home Assistant asks for a new token:
 | Token | What Home Assistant can do with it |
 |---|---|
 | `api.token` (everyday) | everything on this page - limits, bonus minutes, focus, rules, profiles, lock / log off, power, messages, screenshots, time requests - **except** the things below when `api.admin_token` is set on the PC |
-| `api.admin_token` | all of the above, plus: the custom-command buttons (`commands:` in `config.yaml`), `pclink.launch` with a free command line (a configured app by `name` works with the everyday token), *Reload configuration* / `pclink.reload_config`, and installing a PC Link update from the update entity |
+| `api.admin_token` | all of the above, plus: the custom-command buttons (`commands:` in `config.yaml`), `pclink.launch` with a free command line (a configured app by `name` works with the everyday token), *Reload configuration* / `pclink.reload_config`, installing a PC Link update from the update entity, and - in workplace mode - what counts as work and the work hours (`pclink.set_workplace` and the PC's work-settings entities; [WORKPLACE.md](WORKPLACE.md#changing-it-from-home-assistant)) |
 
 Without `api.admin_token` on the PC there is only one token and it may do
 all of it. With the everyday token entered, the admin things fail with
@@ -157,6 +157,7 @@ when only one PC is configured) and an optional `pin` field for the parent PIN:
 | `pclink.answer_time_request` | `user`, `approve` (on / off), `minutes` (optional: other than what was asked for): see [Asking for more time](#asking-for-more-time) |
 | `pclink.set_profile` | `profile` (a configured name, or `normal`), `user` (optional: everyone who has it): see [Profiles](#profiles-holiday-school-day-) |
 | `pclink.reload_config` | |
+| `pclink.set_workplace` | workplace mode, admin level: `work_apps`, `work_sites`, `work_categories` (whole lists), `work_hours` (one line, such as `mon-fri 08:00-17:00`, or `always`), `add`, `remove` (programs and websites one by one), `reset` (true, or the fields): see [Workplace mode](WORKPLACE.md#changing-it-from-home-assistant) |
 | `pclink.command` | `data`: any JSON command from the table at the end of this page (returns the PC's response) |
 
 ```yaml
@@ -298,6 +299,12 @@ Everything is grouped under one HA **device** named after the PC. Its entities:
   message to everyone.
 - `switch` time limits (global on/off), **Parent at home** (auto-extends
   bedtimes; set it from a presence automation).
+- `switch` **User simulator relay**, for testing PC Link with the
+  [user simulator](../tools/usersim/README.md). It is disabled until you enable
+  the entity. While it is on, PC Link's admin token can drive a simulator
+  running in a user's session through the PC's API. Switching it on needs the
+  admin token (enter `api.admin_token` in the integration). It switches itself
+  off after 8 hours; the `until` attribute says when.
 - `button` shut down, reboot, sleep, hibernate, cancel shutdown, lock all
   sessions, **Reload configuration**, **Launch/Close <app>** for each entry in
   `apps:`, plus any custom commands.
@@ -356,6 +363,14 @@ Unlimited users (e.g. parents) get the statistics entities (including
 presence, idle / away time, the usage report, now playing, volume and
 display) but no limit controls and no block list, and are never captured by the screenshot
 feature.
+
+**Workplace mode** ([WORKPLACE.md](WORKPLACE.md)): every recorded employee gets
+the statistics entities of an unlimited user, without *now playing*, plus
+`sensor` **work time today** (idle, away, locked minutes and this week's
+figures as attributes) and **non-work time today** (the programs and
+websites that took it as attributes). The PC has a diagnostic `sensor`
+**Mode**; the Parent PIN, *Parent at home* and the *Time limits* switch are
+not created.
 
 ## Device triggers
 

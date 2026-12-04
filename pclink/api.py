@@ -33,12 +33,30 @@ cannot look at each other's usage.
 ``commands:``), reloading it, the configured custom commands, installing a
 PC Link update and a ``launch`` with a free ``command`` (run through the shell in
 every active session, an administrator's too; launching a configured app by
-name is everyday control).  With ``api.admin_token`` set only that token may do these and
+name is everyday control) - and, for workplace mode, what counts as work and when
+employees are recorded (``set_workplace`` and the PC's work-settings entities).
+With ``api.admin_token`` set only that token may do these and
 ``api.token`` is left with everyday control; without it ``api.token`` may, and
 the configuration additionally needs ``api.allow_config_edit``.
 
 With ``api.tls_cert`` / ``api.tls_key`` the API is served over HTTPS
 (``pclink make-cert`` creates a pair; Home Assistant pins its fingerprint).
+
+Workplace mode (docs/WORKPLACE.md): reads from the PC itself need a token as well
+(the employees of a multiseat PC must not read each other's figures), and a
+second server of this class (``me_only``, on ``127.0.0.1`` only) serves each
+employee their own figures and nothing else:
+
+    GET  /me                    the "My activity" page (HTML; holds no data itself)
+    GET  /api/me                the figures of the employee whose link this is
+                                (``Authorization: Bearer <link token>``)
+
+The relay to the user simulator, a test tool (``usersim_relay``; off unless switched on,
+admin token only):
+
+    GET  /api/usersim                     the simulators running in this PC's sessions
+    GET|POST /api/usersim/<user>/<path>   forwarded to the simulator in <user>'s session
+                                          on 127.0.0.1, without any token
 
 What keeps other parties out besides the tokens: the port is bound exclusively
 (nothing else on the PC can listen on it next to the service), requests without
@@ -51,6 +69,7 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
+import http.client
 import hmac
 import io
 import ipaddress
@@ -69,6 +88,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from . import usersim_relay
 from .config import ApiConfig
 
 log = logging.getLogger(__name__)
@@ -85,6 +105,7 @@ MAX_CONNECTIONS_PER_ADDRESS = 40    # of those without a token (so far), from on
 TOKEN_RESERVE = 16                  # of MAX_CONNECTIONS, kept for connections that show a token ...
 TOKEN_RESERVE_PER_ADDRESS = 4       # ... at most this many of them waiting for theirs from one address
 IDLE_TIMEOUT = 60.0       # seconds a connection may wait for its next request
+USERSIM_CACHE_SECONDS = 10.0   # how long the user simulators found are believed (usersim_relay)
 HEAD_TIMEOUT = 15.0       # seconds a request line with its headers (and a TLS handshake) may take in all
 BODY_TIMEOUT = 60.0       # seconds a request body may take in all
 AUTH_FAILURES = 10        # wrong tokens from one address within AUTH_WINDOW seconds ...
@@ -96,16 +117,21 @@ NONE, READ, WRITE, ADMIN = 0, 1, 2, 3
 THROTTLED = -1
 
 # JSON commands that amount to running code as SYSTEM (see the module text)
-ADMIN_ACTIONS = ("pclink_update_install", "run", "reload")
-ADMIN_ENTITIES = ("pclink_update_install", "reload_config")
+ADMIN_ACTIONS = ("pclink_update_install", "run", "reload", "set_workplace")
+ADMIN_ENTITIES = ("pclink_update_install", "reload_config",
+                  # workplace mode: what counts as work and when employees are recorded
+                  "workplace_hours", "workplace_add_work", "workplace_remove_work", "workplace_reset")
 
 
 def is_admin_command(data: dict[str, Any]) -> bool:
     """Does this JSON command need the admin level (update install, custom command, reload,
-    a ``launch`` with a command line of its own)?"""
+    a ``launch`` with a command line of its own, switching the user simulator relay on)?"""
     action = str(data.get("action", "")).lower()
     if action in ADMIN_ACTIONS:
         return True
+    if action == "usersim_relay":
+        # the relay lets the token drive a test user's desktop; switching it off is everyday control
+        return usersim_relay.wants_on(data.get("on", True))
     if action == "launch":
         # A free ``command`` is run by the agents through the shell in every active session -
         # an administrator's too.  Starting a configured app by name stays everyday control.
@@ -113,6 +139,8 @@ def is_admin_command(data: dict[str, Any]) -> bool:
         return command not in (None, "", False)
     if action == "set":
         entity = str(data.get("entity", "") or "")
+        if entity == "usersim_relay":
+            return usersim_relay.wants_on(data.get("value", ""))
         return entity in ADMIN_ENTITIES or entity.startswith("cmd_")
     return False
 
@@ -169,6 +197,9 @@ class ApiBackend:
     def api_config_text(self) -> str: ...
     def api_config_write(self, text: str) -> dict[str, Any]: ...
     def api_reload(self) -> dict[str, Any]: ...
+    def api_my_data(self, token: Optional[str]) -> Optional[dict[str, Any]]: ...
+    def api_usersim(self, user: Optional[str]) -> dict[str, Any]: ...
+    def api_usersim_log(self, user: str, what: str) -> None: ...
 
 
 class AuthThrottle:
@@ -666,10 +697,17 @@ def _tls_handshake(sock: "ssl.SSLSocket", seconds: float) -> bool:
 
 
 class ApiServer:
-    def __init__(self, cfg: ApiConfig, backend: ApiBackend, html: str = ""):
+    def __init__(self, cfg: ApiConfig, backend: ApiBackend, html: str = "", me_html: str = "",
+                 me_only: bool = False):
         self.cfg = cfg
         self.backend = backend
         self.html = html
+        # the employees' "My activity" page: ``me_only`` serves it and nothing else (workplace mode)
+        self.me_html = me_html
+        self.me_only = me_only
+        self.me_headers = self._page_headers(me_html) if me_html else {}
+        # workplace mode: no reads without a token from the PC itself either (set by the service)
+        self.private_reads = False
         self._server: Optional[_Server] = None
         self._extra: list[_Server] = []          # the same port on the other IP version (listen_plan)
         self._thread: Optional[threading.Thread] = None
@@ -680,6 +718,21 @@ class ApiServer:
         self.throttle = AuthThrottle()
         self.host_names: set[str] = {"localhost"}
         self.page_headers = self._page_headers(html)
+        self._usersim_found: dict[tuple[int, ...], tuple[float, list[dict[str, Any]]]] = {}
+        self._usersim_lock = threading.Lock()
+
+    def usersim_find(self, sessions: list[int], fresh: bool = False) -> list[dict[str, Any]]:
+        """The user simulators in these sessions (looked for at most every few seconds)."""
+        key = tuple(sorted(int(s) for s in sessions))
+        now = time.monotonic()
+        with self._usersim_lock:
+            hit = self._usersim_found.get(key)
+            if hit and not fresh and now - hit[0] < USERSIM_CACHE_SECONDS:
+                return hit[1]
+        found = usersim_relay.find(key)
+        with self._usersim_lock:
+            self._usersim_found[key] = (now, found)
+        return found
 
     # -- lifecycle ---------------------------------------------------------------------
     @property
@@ -821,7 +874,9 @@ class ApiServer:
 
     def check(self, token: Optional[str], address: str) -> int:
         """``token_level`` behind the throttle: ``THROTTLED`` while the address is locked out."""
-        if not token:
+        if not token or self.me_only:
+            # (the "My activity" server knows no API tokens: what it is shown are links, which
+            # the backend looks at - counting them as wrong tokens would lock the page out)
             return NONE
         if self.throttle.blocked(address) > 0:
             return THROTTLED
@@ -849,8 +904,9 @@ class ApiServer:
 
     @property
     def open_local_reads(self) -> bool:
-        """May programs on the PC itself read without a token?  Not once a read token is set."""
-        return not self.cfg.read_token
+        """May programs on the PC itself read without a token?  Not once a read token is set,
+        nor in workplace mode, nor on the "My activity" server."""
+        return not self.cfg.read_token and not self.private_reads and not self.me_only
 
     @property
     def loopback_only(self) -> bool:
@@ -1088,6 +1144,9 @@ class _Handler(BaseHTTPRequestHandler):
         api = self.server_api
         path = urlsplit(self.path).path.rstrip("/") or "/"
         try:
+            if api.me_only:
+                self._me_route(path)
+                return
             if path == "/api/ws":
                 self._websocket()
                 return
@@ -1165,6 +1224,8 @@ class _Handler(BaseHTTPRequestHandler):
                 if not self._config_allowed():
                     return
                 self._text(200, api.backend.api_config_text(), "text/yaml; charset=utf-8")
+            elif path == "/api/usersim" or path.startswith("/api/usersim/"):
+                self._usersim("GET")
             else:
                 self._json(404, {"error": "not found"})
         except Exception as exc:  # noqa: BLE001
@@ -1173,6 +1234,81 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": str(exc)})
             except Exception:  # noqa: BLE001
                 pass
+
+    def _me_route(self, path: str) -> None:
+        """The "My activity" server: the page, the figures behind a link, nothing else.
+
+        The page holds no data; it sends the link's token (which names no user) with
+        every request, and the service answers with the figures of whoever it gave that
+        link to - or 401 once it has expired."""
+        api = self.server_api
+        if path == "/me" and api.me_html:
+            self._text(200, api.me_html, "text/html; charset=utf-8", api.me_headers)
+        elif path == "/api/me":
+            data = api.backend.api_my_data(self._token())
+            if data is None:
+                self._json(401, {"error": "expired"})
+            else:
+                self._json(200, data)
+        else:
+            self._json(404, {"error": "not found"})
+
+    def _usersim(self, method: str) -> None:
+        """The relay to the user simulator (``usersim_relay``): admin token, the relay switched on,
+        a simulator running in the user's session; the request goes on to it without any token."""
+        api = self.server_api
+        if self._level() < ADMIN:
+            self._refuse("admin token required (api.admin_token)", 403)
+            return
+        url = urlsplit(self.path)
+        parts = usersim_relay.split_path(url.path.rstrip("/") or url.path)
+        if parts is None:
+            self._discard_body()
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        user, tail = parts
+        raw = self._body() if method == "POST" else b""
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw.strip() else None
+        except ValueError:
+            body = None   # the simulator says what is wrong with it
+        state = api.backend.api_usersim(user or None)
+        if not state.get("on"):
+            self._json(403, {"ok": False, "error": "the user simulator relay is off; switch it on (Home Assistant: "
+                                                   "User simulator relay, or the usersim_relay command)"})
+            return
+        sessions = [int(s) for s in state.get("sessions") or []]
+        if not user:   # the list: who runs one
+            found = api.usersim_find(sessions, fresh=True)
+            names = state.get("users") or {}
+            self._json(200, {"ok": True, "until": state.get("until"),
+                             "simulators": [{**f, "user": names.get(f["session"], names.get(str(f["session"])))}
+                                            for f in found]})
+            return
+        if not sessions:
+            self._json(404, {"ok": False, "error": f"{user} has no session on this PC"})
+            return
+        if state.get("workplace") and usersim_relay.wants_screenshot(method, tail, body):
+            self._json(403, {"ok": False, "error": "screenshots are not passed on: this PC is in workplace mode"})
+            return
+        found = api.usersim_find(sessions)
+        if not found:
+            found = api.usersim_find(sessions, fresh=True)
+        if not found:
+            self._json(404, {"ok": False, "error": f"no user simulator runs in {user}'s session"})
+            return
+        query = usersim_relay.forwarded_query(url.query)
+        target = tail + (f"?{query}" if query else "")
+        if usersim_relay.logged(method, tail, body):
+            api.backend.api_usersim_log(user, usersim_relay.describe(method, tail, body))
+        try:
+            status, ctype, data = usersim_relay.forward(found[0]["port"], method, target,
+                                                        raw if method == "POST" else None)
+        except (OSError, http.client.HTTPException) as exc:
+            api.usersim_find(sessions, fresh=True)   # it may have gone: look again next time
+            self._json(502, {"ok": False, "error": f"the user simulator did not answer: {exc}"})
+            return
+        self._send(status, data, ctype)
 
     def _config_allowed(self) -> bool:
         """Answer and return False unless this request may read / write the configuration."""
@@ -1190,6 +1326,9 @@ class _Handler(BaseHTTPRequestHandler):
         api = self.server_api
         path = urlsplit(self.path).path.rstrip("/")
         try:
+            if api.me_only:   # the "My activity" server only reads
+                self._refuse("not found", 404)
+                return
             if not self._authorized(write=True):
                 self._refuse("token required")
                 return
@@ -1207,6 +1346,8 @@ class _Handler(BaseHTTPRequestHandler):
                     self._refuse("admin token required (api.admin_token)", 403)
                     return
                 self._json(200, api.backend.api_reload())
+            elif path == "/api/usersim" or path.startswith("/api/usersim/"):
+                self._usersim("POST")
             else:
                 self._json(404, {"error": "not found"})
         except (ValueError, json.JSONDecodeError) as exc:
@@ -1219,6 +1360,9 @@ class _Handler(BaseHTTPRequestHandler):
         api = self.server_api
         path = urlsplit(self.path).path.rstrip("/")
         try:
+            if api.me_only:   # the "My activity" server only reads
+                self._refuse("not found", 404)
+                return
             if not self._authorized(write=True):
                 self._refuse("token required")
                 return

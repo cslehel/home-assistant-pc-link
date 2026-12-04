@@ -28,6 +28,12 @@ It is built for machines running multiseat software - **ASTER** or **Hydra
 Multi-Seat** - where several users are logged in and active at the same time:
 every Windows session (seat) is tracked and limited independently.
 
+A second mode, **workplace mode** (`mode: workplace`), turns it into activity
+statistics for employees instead: time at work programs and websites and at
+other ones, idle and away time - nothing limited, no screenshots, no window
+titles or page addresses, a tray icon that always says so, and a page where
+everybody sees their own figures. See [docs/WORKPLACE.md](docs/WORKPLACE.md).
+
 > **Platform:** the service runs on Windows 10/11. The code imports and its
 > full test suite runs on any OS, but session control, login blocking and the
 > tray agent are Windows-only.
@@ -118,6 +124,17 @@ foreground window changes.
 Optional, off by default: a parent can request a **screenshot** of a child's
 screen from Home Assistant (a `camera` entity). PIN-gated, the child is told,
 and parent accounts are never captured. See `screenshots:` in the config.
+
+### Workplace mode (employee activity statistics)
+`mode: workplace` switches parental control off and records, per employee and
+day, the time at the declared **work** programs and websites, at **other**
+ones, and idle, away and locked time - only within the work hours, and never
+for excluded accounts. Window titles and page addresses are dropped in the
+employee's own session; no screenshots are taken. The tray icon always shows
+that activity is recorded (with a daily notice), and **My activity** in its
+menu opens the employee's own figures from a page served on `127.0.0.1` only.
+Check the law where the PC is first (GDPR in the EU). See
+[docs/WORKPLACE.md](docs/WORKPLACE.md).
 
 ### Home Assistant integration
 A **PC Link integration** for Home Assistant (HACS-installable, UI setup, the

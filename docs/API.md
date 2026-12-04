@@ -35,9 +35,9 @@ Send the token as `Authorization: Bearer <token>`, `X-Token: <token>` or
 
 | Request | From loopback | From elsewhere |
 |---|---|---|
-| reads (`GET`) | no token needed, unless `api.read_token` is set | `token` or `read_token` |
+| reads (`GET`) | no token needed, unless `api.read_token` is set or the PC is in workplace mode | `token` or `read_token` |
 | commands (`POST /api/command`), screenshots | `token` | `token` |
-| admin: the configuration, `POST /api/reload`, custom commands, installing a PC Link update, `launch` with a `command` | `admin_token`; without one configured: `token` | the same |
+| admin: the configuration, `POST /api/reload`, custom commands, installing a PC Link update, `launch` with a `command`, the user simulator relay (switching it on, and every request through it) | `admin_token`; without one configured: `token` | the same |
 
 Without `api.token` the API is read-only. Binding to a non-loopback address
 without a token is rejected at config validation. Grants still go through the
@@ -157,6 +157,7 @@ start.
 | GET | `/api/config` | `config.yaml` as text (admin) |
 | PUT | `/api/config` | validate, write and reload the YAML in the body (admin) |
 | GET | `/api/ws` | WebSocket (below) |
+| GET, POST | `/api/usersim`, `/api/usersim/<user>/<path>` | the user simulator relay, a test tool (admin; [below](#user-simulator-relay)) |
 
 ### Entity catalog
 
@@ -364,3 +365,82 @@ configuration; the reason is in the service log, in the event log
 against their type (`tick_seconds: fast` is an error, `port: "1883"` is read as
 a number) and the obvious ranges (ports, positive intervals, screenshot
 quality).
+
+## Workplace mode
+
+With `mode: workplace` (see [WORKPLACE.md](WORKPLACE.md)):
+
+- every read needs a token, also from the PC itself, as if `api.read_token`
+  were set: employees logged in on the same PC must not read each other's
+  figures;
+- the commands of parental control (`add_minutes`, `block`, `focus`,
+  `screenshot`, `set_limit`, the rule and block-list actions, the PIN, ...)
+  are answered with `{"ok": false, "error": "... this PC is in workplace mode"}`;
+- the user payload has `work_minutes`, `other_minutes`, `work_details` and
+  `other_details`; `activity_details` holds the program and the website but no
+  window title or page address, and `now_playing` / `media` are empty;
+- the PC payload's `mode` (also on the parental side) says which mode is in
+  force; `workplace_details` holds the work lists and hours in force
+  (`workplace_hours` the hours on one line);
+- `{"action": "set_workplace", ...}` changes what counts as work and the work
+  hours over `config.yaml`. It is **admin** level (like `reload`): fields
+  `work_apps`, `work_sites`, `work_categories` (whole lists), `work_hours` (a
+  mapping as in `config.yaml`, one line such as `"mon-fri 08:00-17:00; sat off"`,
+  or `"always"`), `add` / `remove` (programs - `name.exe` - and websites one by
+  one) and `reset` (`true`, or a list of field names). The answer:
+  `{"ok": true, "changed": [...], "workplace": {...}}`. The entity commands
+  `workplace_hours`, `workplace_add_work`, `workplace_remove_work` and
+  `workplace_reset` do the same and are admin level too.
+
+A second, separate server of the service serves the employees' **My
+activity** page. It runs only in workplace mode with `workplace.my_data`, is
+bound to `127.0.0.1:47393` (`workplace.my_data_port`), speaks plain HTTP and
+knows two requests:
+
+| Request | |
+|---|---|
+| `GET /me` | the page (HTML; holds no data) |
+| `GET /api/me` with `Authorization: Bearer <link>` | the figures of the employee the link was made for; 401 once it expired |
+
+Links are made by the service when an employee's agent asks for one (*My
+activity* in the tray), and handed to that agent only. They name no user and
+expire after 8 hours. Everything else on that port is answered with 404. The
+port needs no firewall rule: it cannot be reached from another computer.
+
+## User simulator relay
+
+The user simulator ([tools/usersim](../tools/usersim/README.md)) is a test tool:
+it runs in the session of a test account and does what a person would do there,
+told over HTTP. The relay reaches it through this API, so a test uses PC Link's
+HTTPS and admin token, and the simulator needs no port of its own on the
+network.
+
+The relay is **off** until it is switched on - the PC's *User simulator relay*
+switch in Home Assistant (disabled until enabled there), or the command below -
+and switches itself off after 8 hours. Switching it on, and every request
+through it, is **admin** level; switching it off is everyday control.
+
+```json
+{"action": "usersim_relay", "on": true, "hours": 2}      (admin; hours: 8 when left out, at most 72)
+{"action": "usersim_relay", "on": false}
+{"action": "set", "entity": "usersim_relay", "value": "ON"}
+```
+
+| Request | |
+|---|---|
+| `GET /api/usersim` | the simulators running in this PC's sessions: `user`, `session`, `port`, `version`, and the relay's `until` |
+| `GET` / `POST /api/usersim/<user>/<path>` | `<path>` (with its query string, without `token`) of the simulator in `<user>`'s session, e.g. `/api/usersim/luca/status`, `POST /api/usersim/luca/do` |
+
+The answer is the simulator's, passed on as it is (JSON, or a PNG for
+`/screenshot`). PC Link's own answers: 403 when the relay is off or the token
+is not the admin token, 404 when the user has no session or no simulator runs
+in it, 502 when the simulator does not answer.
+
+The relay forwards to `127.0.0.1` only, to a process that listens on a
+simulator port (47400-47409) in that user's session and answers `/ping` as the
+simulator. It passes no token on: the simulator accepts the connection because
+Windows says it belongs to the PC Link service process. Every relayed request
+that acts (not the reads a client polls) is written to the event log as
+`usersim` (`POST /do fake_app`); switching the relay is logged as
+`usersim_relay`. In workplace mode no screenshot is passed on. The PC payload
+has `usersim_relay` (on / off) and `usersim_relay_details.until`.

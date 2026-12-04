@@ -20,6 +20,7 @@ from .util import slugify
 USER_STATUS_OPTIONS = ["logged_off", "active", "idle", "away", "locked", "disconnected"]
 PRESENCE_OPTIONS = ["active", "passive", "idle", "away", "none"]
 ACTIVITY_OPTIONS = ["none", "locked", "idle", "gaming", "browsing", "app"]
+MODE_OPTIONS = ["parental", "workplace"]
 RULE_STATE_OPTIONS = ["ok", "used_up", "blocked", "outside_hours", "off"]
 
 # Device triggers ("Kevin ran out of time") - type -> human label shown in the HA automation editor
@@ -54,6 +55,8 @@ USER_TRIGGERS = {
 PC_TRIGGERS = {
     "started": "service started",
     "config_reloaded": "configuration reloaded",
+    "mode_changed": "switched between parental and workplace mode",
+    "workplace_changed": "work programs, websites or hours changed",
     "parent_unlocked": "parent PIN entered",
     "pin_wrong": "wrong parent PIN entered",
     "pin_locked_out": "parent PIN locked out",
@@ -240,9 +243,14 @@ class EntityFactory:
                 "category": "diagnostic" if diagnostic else None}
         return self._entity("binary_sensor", object_id, spec)
 
-    def switch(self, object_id: str, name: str, key: str, *, icon: Optional[str] = None, config: bool = True) -> Entity:
+    def switch(self, object_id: str, name: str, key: str, *, icon: Optional[str] = None, config: bool = True,
+               attributes_key: Optional[str] = None, enabled: bool = True) -> Entity:
         spec = {"platform": "switch", "name": name, "value": key, "icon": icon,
                 "category": "config" if config else None, "command": object_id}
+        if attributes_key:
+            spec["attributes"] = attributes_key
+        if not enabled:
+            spec["enabled"] = False
         return self._entity("switch", object_id, spec)
 
     def number(self, object_id: str, name: str, key: str, *,
@@ -359,12 +367,30 @@ class EntityFactory:
                                  attributes_key="pclink_update_info", notes_key="pclink_update_release_notes",
                                  percentage_key="pclink_update_percentage"))
             e.append(self.button("pclink_update_check", "Check for PC Link update", icon="mdi:update", config=True))
-        if self.cfg.time_limits.pin_enabled:
-            e.append(self.text("parent_pin", "Parent PIN", icon="mdi:form-textbox-password", password=True,
-                               key="parent_pin_state", config=True))
-            e.append(self.binary_sensor("parent_unlocked", "Parent PIN unlocked", "parent_unlocked", device_class="lock", icon="mdi:shield-key"))
-        e.append(self.switch("parent_present", "Parent at home", "parent_present", icon="mdi:home-account"))
+        workplace = self.cfg.workplace_mode
+        e.append(s("mode", "Mode", "mode", device_class="enum", options=list(MODE_OPTIONS),
+                   icon="mdi:briefcase-account" if workplace else "mdi:human-male-child", diagnostic=True))
+        if workplace:
+            # what counts as work and when activity is recorded; changing them needs the admin token
+            e.append(s("work_definition", "Work programs and websites", "workplace_work_count", icon="mdi:briefcase-check",
+                       attributes_key="workplace_details"))
+            e.append(self.text("workplace_hours", "Work hours", icon="mdi:briefcase-clock", key="workplace_hours", config=True))
+            e.append(self.text("workplace_add_work", "Add work program or website", icon="mdi:briefcase-plus", config=True))
+            e.append(self.text("workplace_remove_work", "Remove work program or website", icon="mdi:briefcase-minus",
+                               config=True))
+            e.append(self.button("workplace_reset", "Reset work settings to config.yaml", icon="mdi:briefcase-remove",
+                                 config=True))
+        if not workplace:   # parental control only: nothing in workplace mode is limited or PIN-gated
+            if self.cfg.time_limits.pin_enabled:
+                e.append(self.text("parent_pin", "Parent PIN", icon="mdi:form-textbox-password", password=True,
+                                   key="parent_pin_state", config=True))
+                e.append(self.binary_sensor("parent_unlocked", "Parent PIN unlocked", "parent_unlocked", device_class="lock", icon="mdi:shield-key"))
+            e.append(self.switch("parent_present", "Parent at home", "parent_present", icon="mdi:home-account"))
         e.append(self.button("reload_config", "Reload configuration", icon="mdi:reload", config=True))
+        # a test tool (tools/usersim): disabled in Home Assistant until somebody enables it; switching it
+        # on needs the admin token, and it switches itself off again (usersim_relay.DEFAULT_HOURS)
+        e.append(self.switch("usersim_relay", "User simulator relay", "usersim_relay", icon="mdi:remote-desktop",
+                             attributes_key="usersim_relay_details", enabled=False))
         for app in self.cfg.apps:
             if app.launch:
                 e.append(self.button(f"launch_{app.slug}", f"Launch {app.name}", icon=app.icon))
@@ -382,7 +408,8 @@ class EntityFactory:
             e.append(self.button("hibernate", "Hibernate", icon="mdi:power-sleep"))
         e.append(self.button("lock_all", "Lock all sessions", icon="mdi:lock"))
         e.append(self.button("cancel_shutdown", "Cancel shutdown", icon="mdi:power-off", config=True))
-        e.append(self.switch("time_limits_enabled", "Time limits", "time_limits_enabled", icon="mdi:timer-lock"))
+        if not workplace:
+            e.append(self.switch("time_limits_enabled", "Time limits", "time_limits_enabled", icon="mdi:timer-lock"))
         e.append(self.text("broadcast_message", "Message to everyone", icon="mdi:message-alert"))
         for cmd in self.cfg.commands:
             e.append(self.button(f"cmd_{cmd.slug}", cmd.name, icon=cmd.icon))
@@ -412,7 +439,13 @@ class EntityFactory:
         e.append(s("activity", "activity", "activity", icon="mdi:controller", attributes_key="activity_details"))
         e.append(s("current_app", "current app", "app", icon="mdi:application"))
         e.append(s("current_website", "current website", "domain", icon="mdi:web"))
-        if self.cfg.activity.now_playing:
+        if self.cfg.workplace_mode:
+            # work time and the rest (workplace mode never has what is playing: its title is not kept)
+            e.append(s("work_today", "work time today", "work_minutes", unit="min", device_class="duration",
+                       state_class="total_increasing", icon="mdi:briefcase-clock", precision=0, attributes_key="work_details"))
+            e.append(s("other_today", "non-work time today", "other_minutes", unit="min", device_class="duration",
+                       state_class="total_increasing", icon="mdi:briefcase-off", precision=0, attributes_key="other_details"))
+        elif self.cfg.activity.now_playing:
             e.append(s("now_playing", "now playing", "now_playing", icon="mdi:music-note", attributes_key="media"))
         e.append(s("time_used_today", "time used today", "used_minutes", unit="min", device_class="duration", state_class="total_increasing", icon="mdi:timer-sand", precision=0, attributes_key="history"))
         e.append(s("gaming_today", "gaming today", "gaming_minutes", unit="min", device_class="duration", state_class="total_increasing", icon="mdi:gamepad-variant", precision=0, attributes_key="top_games"))
@@ -510,7 +543,7 @@ class EntityFactory:
 
     def _screenshot_allowed(self, user: str, managed: bool) -> bool:
         sc = self.cfg.screenshots
-        if not sc.enabled:
+        if not sc.enabled or self.cfg.workplace_mode:
             return False
         if sc.users:
             return user.lower() in sc.users
